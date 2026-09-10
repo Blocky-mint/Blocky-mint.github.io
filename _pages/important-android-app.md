@@ -77,6 +77,12 @@ permalink: /important-android-app/
 - [Mobile Legends; Adventure](https://play.google.com/store/apps/details?id=com.moonton.akakuro)
 - [Haze Reverb](https://play.google.com/store/apps/details?id=com.gennmugame.hazereverb)
 - [Neural Cloud](https://play.google.com/store/apps/details?id=com.sunborn.neuralcloud.en)
+- LibreTorrent
+- I2P
+- Bibit
+- Privacy Browser
+- IKD
+
 
 ### laptop app on linuxmint:
 
