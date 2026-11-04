@@ -82,9 +82,10 @@ permalink: /important-android-app/
 - Bibit
 - Privacy Browser
 - IKD
-- Orbot
+- CloudFlare WARP
 - The NOexistenceN of you AND me
 - MyTelkomsel
+- Gemini Notebook
 
 ### laptop app on linuxmint:
 
