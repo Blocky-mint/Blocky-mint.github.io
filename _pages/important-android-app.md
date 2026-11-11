@@ -86,6 +86,8 @@ permalink: /important-android-app/
 - The NOexistenceN of you AND me
 - MyTelkomsel
 - Gemini Notebook
+- IBKR Mobile
+- Evertale
 
 ### laptop app on linuxmint:
 
