@@ -88,6 +88,9 @@ permalink: /important-android-app/
 - Gemini Notebook
 - IBKR Mobile
 - Evertale
+- [Network Scanner](https://f-droid.org/packages/com.networkscanner.app)
+- OONI Probe
+- PCAPdroid
 
 ### laptop app on linuxmint:
 
