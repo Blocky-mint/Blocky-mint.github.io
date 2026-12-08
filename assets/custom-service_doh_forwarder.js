@@ -1,48 +1,28 @@
-/**
- * LILITH's Paranoid-Grade Zero-Trust DoH & RFC 9460 ECH-Forcing Fortress
- * Architecture: ControlD (OS) -> WARP VPN (L3) -> Firefox DoH Tier-2 (Browser ECH)
- *
- * CLOUDFLARE DASHBOARD CONFIG:
- * 1) Workers -> Settings -> Variables and Secrets -> Add "Secret" (Encrypted):
- *    - AUTH_TOKEN        : Primary secret (min. 32 chars; recommended 64 hex chars)
- *    - AUTH_TOKEN_NEXT   : Optional rotation secret (min. 32 chars when active)
- *    - ALLOWED_COUNTRIES : Optional comma-separated ISO codes (e.g. "ID,SG")
- * 2) Workers -> Settings -> Observability -> Disable Workers Logs
- *
- * AUTH MODES (100% Backwards Compatible):
- * - Legacy Path : https://<worker>/<AUTH_TOKEN>/dns-query (or <AUTH_TOKEN_NEXT>)
- * - Header Auth : https://<worker>/dns-query + Firefox `network.trr.credentials`
- * - Dual Auth   : If both path token and `Authorization` header are sent, both validate.
- */
-
-const MIN_TOKEN_LENGTH = 32;
-const MAX_TOKEN_LENGTH = 1024;
+const MIN_TOKEN_LEN = 32;
+const MAX_TOKEN_LEN = 1024;
 const MIN_DNS_BYTES = 12;
 const MAX_DNS_BYTES = 4096;
-const MAX_DNS_RESPONSE_BYTES = 65535;
+const MAX_RESP_BYTES = 65535;
 
-// Tuned under Firefox default `network.trr.request-timeout` (3000 ms)
 const TOTAL_BUDGET_MS = 2800;
 const PRIMARY_TIMEOUT_MS = 2400;
 const HELPER_TIMEOUT_MS = 1200;
 
-const STRICT_POST_ONLY = false;   // Set true after confirming Firefox `network.trr.useGET` = false
-const STRICT_TLS13_ONLY = true;   // Firefox uses TLS 1.3; set false only for TLS 1.2 clients
+const STRICT_POST_ONLY = false;
+const STRICT_TLS13_ONLY = true;
 
 const UPSTREAM_DOH = 'https://cloudflare-dns.com/dns-query';
-const ECH_SOURCE_DOH = 'https://cloudflare-dns.com/dns-query';
 const ECH_CACHE_MAX_TTL_SEC = 300;
 const EDNS_PAD_BLOCK_BYTES = 468;
 
-const BASE64URL_DNS_REGEX = /^[A-Za-z0-9_-]{16,5462}$/;
-const PATH_WITH_TOKEN_REGEX = /^\/([^/]+)\/dns-query$/;
-
+const BASE64URL_DNS_RE = /^[A-Za-z0-9_-]{16,5462}$/;
 const SINGLE_NAME_RRS = new Set([2, 3, 4, 5, 7, 8, 9, 12]);
 const TWO_NAME_RRS = new Set([14, 17]);
 const PREF_NAME_RRS = new Set([15, 18, 21, 36]);
 const DNSSEC_RRS = new Set([24, 43, 46, 47, 48, 50, 51]);
 
-const SECURITY_HEADERS = {
+const HEADERS = {
+  'Cache-Control': 'private, no-store',
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
@@ -54,105 +34,73 @@ const SECURITY_HEADERS = {
   'X-Robots-Tag': 'noindex, nofollow'
 };
 
-function compileV4Cidrs(cidrs) {
-  return cidrs.map(cidr => {
-    const [ip, pStr] = cidr.split('/');
-    const p = Number(pStr);
-    const b = ip.split('.').map(Number);
-    const addr = ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]) >>> 0;
-    const mask = p === 0 ? 0 : ((0xFFFFFFFF << (32 - p)) >>> 0);
-    return { net: (addr & mask) >>> 0, mask };
+const u32 = b => ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]) >>> 0;
+const u16be = n => new Uint8Array([(n >>> 8) & 0xff, n & 0xff]);
+const u32be = n => new Uint8Array([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
+
+function v4Matcher(cidrs) {
+  const nets = cidrs.map(c => {
+    const [ip, p] = c.split('/');
+    const bits = Number(p);
+    const mask = bits === 0 ? 0 : ((0xffffffff << (32 - bits)) >>> 0);
+    return [(u32(ip.split('.').map(Number)) & mask) >>> 0, mask];
   });
+  return b => Boolean(b && b.length === 4 && nets.some(([net, mask]) => ((u32(b) & mask) >>> 0) === net));
 }
 
-// Official Cloudflare Proxy Ranges (excludes 1.1.1.1/1.0.0.1 resolver anycast)
-const CF_V4_NETS = compileV4Cidrs([
-  '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
-  '104.16.0.0/13',   '104.24.0.0/14',   '108.162.192.0/18',
-  '131.0.72.0/22',   '141.101.64.0/18', '162.158.0.0/15',
-  '172.64.0.0/13',   '173.245.48.0/20', '188.114.96.0/20',
-  '190.93.240.0/20', '197.234.240.0/22','198.41.128.0/17'
+function v6Matcher(rules) {
+  const compiled = rules.map(([hex, bits]) => {
+    const bytes = new Uint8Array(hex.length >> 1);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    const rem = bits & 7;
+    return { bytes, full: bits >> 3, remMask: rem ? ((0xff << (8 - rem)) & 0xff) : 0 };
+  });
+  return b => {
+    if (!b || b.length !== 16) return false;
+    outer: for (const { bytes, full, remMask } of compiled) {
+      for (let i = 0; i < full; i++) if (b[i] !== bytes[i]) continue outer;
+      if (remMask && (b[full] & remMask) !== (bytes[full] & remMask)) continue;
+      return true;
+    }
+    return false;
+  };
+}
+
+// Cloudflare Proxy ranges only (excludes 1.1.1.1 / 1.0.0.1 resolver anycast)
+const isCfV4 = v4Matcher([
+  '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '104.16.0.0/13',   '104.24.0.0/14',
+  '108.162.192.0/18','131.0.72.0/22',   '141.101.64.0/18','162.158.0.0/15',  '172.64.0.0/13',
+  '173.245.48.0/20', '188.114.96.0/20', '190.93.240.0/20','197.234.240.0/22','198.41.128.0/17'
 ]);
-
-const CF_V6_NETS = [
-  { prefix: [0x24, 0x00, 0xcb, 0x00], bits: 32 }, { prefix: [0x26, 0x06, 0x47, 0x00], bits: 32 },
-  { prefix: [0x28, 0x03, 0xf8, 0x00], bits: 32 }, { prefix: [0x24, 0x05, 0xb5, 0x00], bits: 32 },
-  { prefix: [0x24, 0x05, 0x81, 0x00], bits: 32 }, { prefix: [0x2a, 0x06, 0x98, 0xc0], bits: 29 },
-  { prefix: [0x2c, 0x0f, 0xf2, 0x48], bits: 32 }
-];
-
-const DISALLOWED_V4_NETS = compileV4Cidrs([
-  '0.0.0.0/8',      '10.0.0.0/8',     '100.64.0.0/10',   '127.0.0.0/8',
-  '169.254.0.0/16', '172.16.0.0/12',  '192.0.0.0/24',    '192.0.2.0/24',
-  '192.168.0.0/16', '198.18.0.0/15',  '198.51.100.0/24', '203.0.113.0/24',
-  '224.0.0.0/4',    '240.0.0.0/4'
+const isBadV4 = v4Matcher([
+  '0.0.0.0/8',     '10.0.0.0/8',    '100.64.0.0/10',  '127.0.0.0/8',     '169.254.0.0/16',
+  '172.16.0.0/12', '192.0.0.0/24',  '192.0.2.0/24',   '192.168.0.0/16',  '198.18.0.0/15',
+  '198.51.100.0/24','203.0.113.0/24','224.0.0.0/4',   '240.0.0.0/4'
 ]);
+const isCfV6 = v6Matcher([
+  ['2400cb00', 32], ['26064700', 32], ['2803f800', 32], ['2405b500', 32],
+  ['24058100', 32], ['2a0698c0', 29], ['2c0ff248', 32]
+]);
+const isBadV6 = v6Matcher([
+  ['00000000000000000000000000000000', 128], ['00000000000000000000000000000001', 128],
+  ['00000000000000000000ffff', 96], ['0100000000000000', 64], ['20010db8', 32],
+  ['fc00', 7], ['fe80', 10], ['ff', 8]
+]);
+const isPublicV4 = b => Boolean(b && b.length === 4 && !isBadV4(b));
+const isPublicV6 = b => Boolean(b && b.length === 16 && !isBadV6(b));
 
-const DISALLOWED_V6_NETS = [
-  { prefix: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0], bits: 128 },
-  { prefix: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1], bits: 128 },
-  { prefix: [0,0,0,0,0,0,0,0,0,0,0xff,0xff], bits: 96 },
-  { prefix: [0x01, 0x00, 0x00, 0x00, 0,0,0,0], bits: 64 },
-  { prefix: [0x20, 0x01, 0x0d, 0xb8], bits: 32 },
-  { prefix: [0xfc, 0x00], bits: 7 },
-  { prefix: [0xfe, 0x80], bits: 10 },
-  { prefix: [0xff], bits: 8 }
-];
-
-/** @type {Uint8Array | null} */
-let cachedEchBytes = null;
-let cachedEchExpiresAt = 0;
-/** @type {Promise<{ bytes: Uint8Array, ttlSec: number } | null> | null} */
+let cachedEch = null;
+let cachedEchExp = 0;
 let echInFlight = null;
 
-function matchV4Cidrs(bytes, nets) {
-  if (!bytes || bytes.length !== 4) return false;
-  const val = ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
-  for (const { net, mask } of nets) {
-    if (((val & mask) >>> 0) === net) return true;
-  }
-  return false;
-}
+const reply = (body, status = 200, type = 'text/plain; charset=utf-8') =>
+  new Response(body, { status, headers: { ...HEADERS, 'Content-Type': type } });
+const deny = () => reply('Not Found', 404);
 
-function matchV6Cidrs(bytes, nets) {
-  if (!bytes || bytes.length !== 16) return false;
-  for (const { prefix, bits } of nets) {
-    const fullBytes = bits >> 3;
-    const remBits = bits & 7;
-    let match = true;
-    for (let i = 0; i < fullBytes; i++) {
-      if (bytes[i] !== prefix[i]) { match = false; break; }
-    }
-    if (match && remBits > 0) {
-      const mask = (0xFF << (8 - remBits)) & 0xFF;
-      if ((bytes[fullBytes] & mask) !== (prefix[fullBytes] & mask)) match = false;
-    }
-    if (match) return true;
-  }
-  return false;
-}
-
-const isCloudflareIPv4 = b => matchV4Cidrs(b, CF_V4_NETS);
-const isCloudflareIPv6 = b => matchV6Cidrs(b, CF_V6_NETS);
-const isPublicRoutableIPv4 = b => Boolean(b && b.length === 4 && !matchV4Cidrs(b, DISALLOWED_V4_NETS));
-const isPublicRoutableIPv6 = b => Boolean(b && b.length === 16 && !matchV6Cidrs(b, DISALLOWED_V6_NETS));
-
-function secureResponse(body, init = {}) {
-  const headers = new Headers(init.headers || {});
-  if (!headers.has('Content-Type')) headers.set('Content-Type', 'text/plain; charset=utf-8');
-  headers.set('Cache-Control', 'private, no-store');
-  for (const [key, value] of Object.entries(SECURITY_HEADERS)) headers.set(key, value);
-  return new Response(body, { ...init, headers });
-}
-
-const stealthNotFound = () => secureResponse('Not Found', { status: 404 });
-
-async function timingSafeEqualBytes(aBuf, bBuf) {
-  const a = new Uint8Array(aBuf);
-  const b = new Uint8Array(bBuf);
-  const subtle = /** @type {any} */ (typeof crypto !== 'undefined' ? crypto.subtle : null);
-  if (subtle && typeof subtle.timingSafeEqual === 'function') {
-    return Boolean(subtle.timingSafeEqual(a, b));
+async function timingSafeEqual(aBuf, bBuf) {
+  const a = new Uint8Array(aBuf), b = new Uint8Array(bBuf);
+  if (typeof crypto !== 'undefined' && typeof crypto.subtle?.timingSafeEqual === 'function') {
+    return Boolean(crypto.subtle.timingSafeEqual(a, b));
   }
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -160,41 +108,35 @@ async function timingSafeEqualBytes(aBuf, bBuf) {
   return diff === 0;
 }
 
-async function constantTimeVerifyAny(candidate, primary, secondary) {
-  const encoder = new TextEncoder();
-  const validShape = typeof candidate === 'string' && candidate.length > 0 && candidate.length <= MAX_TOKEN_LENGTH;
-  const safeCandidate = validShape ? candidate : '00000000000000000000000000000000';
-  const hasSecondary = typeof secondary === 'string' && secondary.length >= MIN_TOKEN_LENGTH;
-  const target2 = hasSecondary ? secondary : primary;
+// Hash inputs to fixed 64-byte digests and run dummy work on invalid/missing shapes to avoid timing oracles.
+async function verifyToken(candidate, primary, secondary) {
+  const enc = new TextEncoder();
+  const okShape = typeof candidate === 'string' && candidate.length > 0 && candidate.length <= MAX_TOKEN_LEN;
+  const safeCand = okShape ? candidate : '00000000000000000000000000000000';
+  const hasNext = typeof secondary === 'string' && secondary.length >= MIN_TOKEN_LEN;
 
-  const [hashCandidate, hashTarget1, hashTarget2] = await Promise.all([
-    crypto.subtle.digest('SHA-512', encoder.encode(safeCandidate)),
-    crypto.subtle.digest('SHA-512', encoder.encode(primary)),
-    crypto.subtle.digest('SHA-512', encoder.encode(target2))
+  const [hc, h1, h2] = await Promise.all([
+    crypto.subtle.digest('SHA-512', enc.encode(safeCand)),
+    crypto.subtle.digest('SHA-512', enc.encode(primary)),
+    crypto.subtle.digest('SHA-512', enc.encode(hasNext ? secondary : primary))
   ]);
-
-  const [eq1, eq2] = await Promise.all([
-    timingSafeEqualBytes(hashCandidate, hashTarget1),
-    timingSafeEqualBytes(hashCandidate, hashTarget2)
-  ]);
-
-  return validShape && Boolean((eq1 ? 1 : 0) | (hasSecondary && eq2 ? 1 : 0));
+  const [eq1, eq2] = await Promise.all([timingSafeEqual(hc, h1), timingSafeEqual(hc, h2)]);
+  return okShape && Boolean((eq1 ? 1 : 0) | (hasNext && eq2 ? 1 : 0));
 }
 
-function extractAuthHeaderToken(authHeader) {
-  if (typeof authHeader !== 'string') return null;
-  const trimmed = authHeader.trim();
+function extractToken(header) {
+  if (typeof header !== 'string') return null;
+  const trimmed = header.trim();
   if (!trimmed) return null;
   const bearer = /^Bearer\s+(.+)$/i.exec(trimmed);
   return bearer ? bearer[1].trim() : trimmed;
 }
 
-function decodeBase64Url(b64u) {
-  const b64 = b64u.replace(/-/g, '+').replace(/_/g, '/');
+function decodeBase64Url(s) {
+  const b64 = s.replace(/-/g, '+').replace(/_/g, '/');
   if (b64.length % 4 === 1) return null;
-  const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
   try {
-    const bin = atob(b64 + pad);
+    const bin = atob(b64 + (b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4))));
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
@@ -203,17 +145,16 @@ function decodeBase64Url(b64u) {
   }
 }
 
-async function readBoundedBytes(stream, minBytes, maxBytes) {
+async function readBounded(stream, minBytes, maxBytes) {
   if (!stream) return { ok: false, status: 400, bytes: null };
   const reader = stream.getReader();
   const chunks = [];
   let total = 0;
-
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (!value || value.byteLength === 0) continue;
+      if (!value?.byteLength) continue;
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
@@ -226,22 +167,11 @@ async function readBoundedBytes(stream, minBytes, maxBytes) {
   } finally {
     try { reader.releaseLock(); } catch {}
   }
-
   if (total < minBytes) return { ok: false, status: 400, bytes: null };
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.byteLength;
-  }
-  return { ok: true, status: 200, bytes: out };
+  return { ok: true, status: 200, bytes: concat(chunks) };
 }
 
-// =========================================================================
-// STRICT DNS WIRE-FORMAT PARSER & RFC 9460 SERIALIZER
-// =========================================================================
-
-function concatBytes(parts) {
+function concat(parts) {
   let total = 0;
   for (const p of parts) total += p.length;
   const out = new Uint8Array(total);
@@ -250,35 +180,31 @@ function concatBytes(parts) {
   return out;
 }
 
-function encodeDomainLabels(labels) {
+function encodeLabels(labels) {
   let total = 1;
-  for (const label of labels) {
-    if (!label || label.length < 1 || label.length > 63) throw new Error('Invalid DNS label length');
-    total += 1 + label.length;
+  for (const l of labels) {
+    if (!l || l.length < 1 || l.length > 63) throw new Error('Bad label len');
+    total += 1 + l.length;
   }
   if (total > 255) throw new Error('DNS name > 255');
   const out = new Uint8Array(total);
   let pos = 0;
-  for (const label of labels) {
-    out[pos++] = label.length;
-    out.set(label, pos);
-    pos += label.length;
-  }
+  for (const l of labels) { out[pos++] = l.length; out.set(l, pos); pos += l.length; }
   out[pos] = 0;
   return out;
 }
 
-function asciiLabels(domain) {
-  const enc = new TextEncoder();
-  return domain.split('.').filter(Boolean).map(s => enc.encode(s));
-}
+const asciiLabels = d => d.split('.').filter(Boolean).map(s => new TextEncoder().encode(s));
 
-function labelsToKey(labels) {
-  return labels.map(l => {
-    let s = '';
-    for (let i = 0; i < l.length; i++) s += String.fromCharCode(l[i] >= 65 && l[i] <= 90 ? l[i] + 32 : l[i]);
-    return s;
-  }).join('.');
+// Length-prefixed hex prevents key collisions when binary labels contain '.' or NUL bytes.
+function labelsKey(labels) {
+  let k = '';
+  for (const l of labels) {
+    k += l.length.toString(16) + ':';
+    for (let i = 0; i < l.length; i++) k += (l[i] >= 65 && l[i] <= 90 ? l[i] + 32 : l[i]).toString(16).padStart(2, '0');
+    k += ';';
+  }
+  return k;
 }
 
 function labelsEqual(a, b) {
@@ -294,491 +220,393 @@ function labelsEqual(a, b) {
   return true;
 }
 
-function readDnsName(buf, startOffset) {
-  let pos = startOffset, jumped = false, nextOffset = -1, jumps = 0, totalLen = 0;
+// Strictly backward-only pointers (>= 12) + jump/length caps block compression loops.
+function readName(buf, start) {
+  let pos = start, jumped = false, nextOffset = -1, jumps = 0, totalLen = 0;
   const labels = [];
-
   while (true) {
-    if (pos >= buf.length) throw new Error('DNS name OOB');
+    if (pos >= buf.length) throw new Error('Name OOB');
     const len = buf[pos];
     if (len === 0) { if (!jumped) nextOffset = pos + 1; break; }
-    if ((len & 0xC0) === 0xC0) {
-      if (pos + 1 >= buf.length) throw new Error('DNS ptr OOB');
+    if ((len & 0xc0) === 0xc0) {
+      if (pos + 1 >= buf.length) throw new Error('Ptr OOB');
       if (!jumped) nextOffset = pos + 2;
-      const ptr = ((len & 0x3F) << 8) | buf[pos + 1];
-      if (ptr < 12 || ptr >= pos) throw new Error('DNS illegal ptr');
-      if (++jumps > 16) throw new Error('DNS ptr loop');
+      const ptr = ((len & 0x3f) << 8) | buf[pos + 1];
+      if (ptr < 12 || ptr >= pos) throw new Error('Illegal ptr');
+      if (++jumps > 16) throw new Error('Ptr loop');
       pos = ptr;
       jumped = true;
       continue;
     }
-    if ((len & 0xC0) !== 0) throw new Error('DNS reserved label');
+    if ((len & 0xc0) !== 0) throw new Error('Reserved label');
     pos += 1;
-    if (pos + len > buf.length) throw new Error('DNS label OOB');
+    if (pos + len > buf.length) throw new Error('Label OOB');
     totalLen += len + 1;
-    if (totalLen > 254) throw new Error('DNS name > 255');
+    if (totalLen > 254) throw new Error('Name > 255');
     labels.push(buf.slice(pos, pos + len));
     pos += len;
   }
   return { labels, nextOffset };
 }
 
-function parseDnsRecordList(buf, view, offset, count) {
+function parseRecords(buf, view, offset, count) {
   const records = [];
   let pos = offset;
   for (let i = 0; i < count; i++) {
-    const nameRes = readDnsName(buf, pos);
+    const nameRes = readName(buf, pos);
     pos = nameRes.nextOffset;
-    if (pos + 10 > buf.length) throw new Error('RR header OOB');
+    if (pos + 10 > buf.length) throw new Error('RR hdr OOB');
 
-    const type = view.getUint16(pos, false);
-    const rrClass = view.getUint16(pos + 2, false);
-    const ttl = view.getUint32(pos + 4, false);
-    const rdlength = view.getUint16(pos + 8, false);
+    const type = view.getUint16(pos, false), rrClass = view.getUint16(pos + 2, false);
+    const ttl = view.getUint32(pos + 4, false), rdlen = view.getUint16(pos + 8, false);
     pos += 10;
+    const end = pos + rdlen;
+    if (end > buf.length) throw new Error('RDATA OOB');
 
-    const rdataStart = pos, rdataEnd = pos + rdlength;
-    if (rdataEnd > buf.length) throw new Error('RR RDATA OOB');
-
-    /** @type {any} */
-    let parsedData;
+    let data;
     if (SINGLE_NAME_RRS.has(type)) {
-      const target = readDnsName(buf, rdataStart);
-      if (target.nextOffset !== rdataEnd) throw new Error('Domain RDATA OOB');
-      parsedData = { kind: 'name', target: target.labels };
+      const t = readName(buf, pos);
+      if (t.nextOffset !== end) throw new Error('Name RDATA OOB');
+      data = { kind: 'name', target: t.labels };
     } else if (type === 6) {
-      const mname = readDnsName(buf, rdataStart);
-      const rname = readDnsName(buf, mname.nextOffset);
-      if (rname.nextOffset + 20 !== rdataEnd) throw new Error('SOA RDATA OOB');
-      parsedData = { kind: 'soa', mname: mname.labels, rname: rname.labels, tail: buf.slice(rname.nextOffset, rdataEnd) };
+      const m = readName(buf, pos), r = readName(buf, m.nextOffset);
+      if (r.nextOffset + 20 !== end) throw new Error('SOA RDATA OOB');
+      data = { kind: 'soa', mname: m.labels, rname: r.labels, tail: buf.slice(r.nextOffset, end) };
     } else if (TWO_NAME_RRS.has(type)) {
-      const first = readDnsName(buf, rdataStart);
-      const second = readDnsName(buf, first.nextOffset);
-      if (second.nextOffset !== rdataEnd) throw new Error('Two-name RDATA OOB');
-      parsedData = { kind: 'two-names', first: first.labels, second: second.labels };
+      const f = readName(buf, pos), s = readName(buf, f.nextOffset);
+      if (s.nextOffset !== end) throw new Error('Two-name RDATA OOB');
+      data = { kind: 'two-names', first: f.labels, second: s.labels };
     } else if (PREF_NAME_RRS.has(type)) {
-      if (rdlength < 3) throw new Error('Pref+name RDATA OOB');
-      const exch = readDnsName(buf, rdataStart + 2);
-      if (exch.nextOffset !== rdataEnd) throw new Error('Pref+name RDATA OOB');
-      parsedData = { kind: 'mx', pref: buf.slice(rdataStart, rdataStart + 2), exchange: exch.labels };
+      if (rdlen < 3) throw new Error('Pref RDATA OOB');
+      const ex = readName(buf, pos + 2);
+      if (ex.nextOffset !== end) throw new Error('Pref RDATA OOB');
+      data = { kind: 'mx', pref: buf.slice(pos, pos + 2), exchange: ex.labels };
     } else if (type === 33) {
-      if (rdlength < 7) throw new Error('SRV RDATA OOB');
-      const target = readDnsName(buf, rdataStart + 6);
-      if (target.nextOffset !== rdataEnd) throw new Error('SRV RDATA OOB');
-      parsedData = { kind: 'srv', fixed: buf.slice(rdataStart, rdataStart + 6), target: target.labels };
+      if (rdlen < 7) throw new Error('SRV RDATA OOB');
+      const t = readName(buf, pos + 6);
+      if (t.nextOffset !== end) throw new Error('SRV RDATA OOB');
+      data = { kind: 'srv', fixed: buf.slice(pos, pos + 6), target: t.labels };
     } else if (type === 41) {
       const options = [];
-      let p = rdataStart;
-      while (p < rdataEnd) {
-        if (p + 4 > rdataEnd) throw new Error('OPT option header OOB');
+      for (let p = pos; p < end;) {
+        if (p + 4 > end) throw new Error('OPT hdr OOB');
         const code = view.getUint16(p, false), len = view.getUint16(p + 2, false);
         p += 4;
-        if (p + len > rdataEnd) throw new Error('OPT option val OOB');
+        if (p + len > end) throw new Error('OPT val OOB');
         options.push({ code, value: buf.slice(p, p + len) });
         p += len;
       }
-      parsedData = { kind: 'opt', options };
+      data = { kind: 'opt', options };
     } else if (type === 64 || type === 65) {
-      if (rdlength < 3) throw new Error('SVCB/HTTPS RDATA OOB');
-      const svcPriority = view.getUint16(rdataStart, false);
-      const targetName = readDnsName(buf, rdataStart + 2);
-      if (targetName.nextOffset > rdataEnd) throw new Error('SVCB/HTTPS target OOB');
+      if (rdlen < 3) throw new Error('HTTPS RDATA OOB');
+      const svcPriority = view.getUint16(pos, false);
+      const targetName = readName(buf, pos + 2);
+      if (targetName.nextOffset > end) throw new Error('HTTPS target OOB');
       if (svcPriority === 0) {
-        parsedData = { kind: 'https-alias', svcPriority, targetName: targetName.labels, rawTail: buf.slice(targetName.nextOffset, rdataEnd) };
+        data = { kind: 'https-alias', targetName: targetName.labels, rawTail: buf.slice(targetName.nextOffset, end) };
       } else {
-        const params = [], seenKeys = new Set();
-        let p = targetName.nextOffset;
-        while (p < rdataEnd) {
-          if (p + 4 > rdataEnd) throw new Error('SvcParam header OOB');
+        const params = [], seen = new Set();
+        for (let p = targetName.nextOffset; p < end;) {
+          if (p + 4 > end) throw new Error('SvcParam hdr OOB');
           const key = view.getUint16(p, false), len = view.getUint16(p + 2, false);
           p += 4;
-          if (p + len > rdataEnd) throw new Error('SvcParam val OOB');
-          if (seenKeys.has(key)) throw new Error('Duplicate SvcParamKey');
-          seenKeys.add(key);
+          if (p + len > end) throw new Error('SvcParam val OOB');
+          if (seen.has(key)) throw new Error('Dup SvcParamKey');
+          seen.add(key);
           params.push({ key, value: buf.slice(p, p + len) });
           p += len;
         }
-        parsedData = { kind: 'https', svcPriority, targetName: targetName.labels, params };
+        data = { kind: 'https', svcPriority, targetName: targetName.labels, params };
       }
     } else {
-      parsedData = { kind: 'raw', raw: buf.slice(rdataStart, rdataEnd) };
+      data = { kind: 'raw', raw: buf.slice(pos, end) };
     }
-
-    records.push({ name: nameRes.labels, type, rrClass, ttl, data: parsedData });
-    pos = rdataEnd;
+    records.push({ name: nameRes.labels, type, rrClass, ttl, data });
+    pos = end;
   }
   return { records, nextOffset: pos };
 }
 
-function parseDnsMessage(buf, strictTrailing = true) {
+function parseDns(buf, strictTrailing = true) {
   if (buf.length < 12) throw new Error('DNS too short');
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const id = view.getUint16(0, false), flags = view.getUint16(2, false);
-  const qdcount = view.getUint16(4, false), ancount = view.getUint16(6, false);
-  const nscount = view.getUint16(8, false), arcount = view.getUint16(10, false);
+  const qd = view.getUint16(4, false), an = view.getUint16(6, false);
+  const ns = view.getUint16(8, false), ar = view.getUint16(10, false);
 
   let pos = 12;
   const questions = [];
-  for (let i = 0; i < qdcount; i++) {
-    const qn = readDnsName(buf, pos);
+  for (let i = 0; i < qd; i++) {
+    const qn = readName(buf, pos);
     pos = qn.nextOffset;
     if (pos + 4 > buf.length) throw new Error('Question OOB');
     questions.push({ labels: qn.labels, qtype: view.getUint16(pos, false), qclass: view.getUint16(pos + 2, false) });
     pos += 4;
   }
-
-  const ans = parseDnsRecordList(buf, view, pos, ancount);
-  const auth = parseDnsRecordList(buf, view, ans.nextOffset, nscount);
-  const add = parseDnsRecordList(buf, view, auth.nextOffset, arcount);
-  if (strictTrailing && add.nextOffset !== buf.length) throw new Error('Trailing bytes after DNS message');
-
+  const ans = parseRecords(buf, view, pos, an);
+  const auth = parseRecords(buf, view, ans.nextOffset, ns);
+  const add = parseRecords(buf, view, auth.nextOffset, ar);
+  if (strictTrailing && add.nextOffset !== buf.length) throw new Error('Trailing DNS bytes');
   return { id, flags, questions, answers: ans.records, authorities: auth.records, additionals: add.records };
 }
 
-function validateInboundDnsQuery(buf) {
+function parseInboundQuery(buf) {
   if (!buf || buf.byteLength < MIN_DNS_BYTES || buf.byteLength > MAX_DNS_BYTES) return null;
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const flags = view.getUint16(2, false);
-  const qr = (flags >> 15) & 1, opcode = (flags >> 11) & 0xF, tc = (flags >> 9) & 1, z = (flags >> 6) & 1, rcode = flags & 0xF;
-  const qdcount = view.getUint16(4, false), ancount = view.getUint16(6, false), nscount = view.getUint16(8, false), arcount = view.getUint16(10, false);
-
-  if (qr !== 0 || opcode !== 0 || tc !== 0 || z !== 0 || rcode !== 0) return null;
-  if (qdcount !== 1 || ancount !== 0 || nscount !== 0 || arcount > 1) return null;
-
+  const f = view.getUint16(2, false);
+  const qd = view.getUint16(4, false), an = view.getUint16(6, false), ns = view.getUint16(8, false), ar = view.getUint16(10, false);
+  if ((f & 0xf84f) !== 0 || qd !== 1 || an !== 0 || ns !== 0 || ar > 1) return null;
   try {
-    const msg = parseDnsMessage(buf, true);
-    if (arcount === 1) {
-      const opt = msg.additionals[0];
-      if (!opt || opt.type !== 41 || opt.name.length !== 0) return null;
-    }
-    return { labels: msg.questions[0].labels, qtype: msg.questions[0].qtype, qclass: msg.questions[0].qclass };
+    const msg = parseDns(buf, true);
+    if (ar === 1 && (!msg.additionals[0] || msg.additionals[0].type !== 41 || msg.additionals[0].name.length !== 0)) return null;
+    const q = msg.questions[0];
+    return { labels: q.labels, qtype: q.qtype, qclass: q.qclass };
   } catch {
     return null;
   }
 }
 
-function encodeRData(data) {
-  if (data.kind === 'raw') return data.raw;
-  if (data.kind === 'name') return encodeDomainLabels(data.target);
-  if (data.kind === 'two-names') return concatBytes([encodeDomainLabels(data.first), encodeDomainLabels(data.second)]);
-  if (data.kind === 'soa') return concatBytes([encodeDomainLabels(data.mname), encodeDomainLabels(data.rname), data.tail]);
-  if (data.kind === 'mx') return concatBytes([data.pref, encodeDomainLabels(data.exchange)]);
-  if (data.kind === 'srv') return concatBytes([data.fixed, encodeDomainLabels(data.target)]);
-  if (data.kind === 'opt') {
-    let total = 0;
-    for (const opt of data.options) total += 4 + opt.value.length;
-    const out = new Uint8Array(total), dv = new DataView(out.buffer);
-    let pos = 0;
-    for (const opt of data.options) {
-      dv.setUint16(pos, opt.code, false);
-      dv.setUint16(pos + 2, opt.value.length, false);
-      out.set(opt.value, pos + 4);
-      pos += 4 + opt.value.length;
-    }
-    return out;
+function encodeRData(d) {
+  if (d.kind === 'raw') return d.raw;
+  if (d.kind === 'name') return encodeLabels(d.target);
+  if (d.kind === 'two-names') return concat([encodeLabels(d.first), encodeLabels(d.second)]);
+  if (d.kind === 'soa') return concat([encodeLabels(d.mname), encodeLabels(d.rname), d.tail]);
+  if (d.kind === 'mx') return concat([d.pref, encodeLabels(d.exchange)]);
+  if (d.kind === 'srv') return concat([d.fixed, encodeLabels(d.target)]);
+  if (d.kind === 'opt') return concat(d.options.map(o => concat([u16be(o.code), u16be(o.value.length), o.value])));
+  if (d.kind === 'https-alias') return concat([u16be(0), encodeLabels(d.targetName), d.rawTail]);
+  if (d.kind === 'https') {
+    const sorted = [...new Map(d.params.map(p => [p.key, p.value])).entries()].sort((a, b) => a[0] - b[0]);
+    const parts = [u16be(d.svcPriority), encodeLabels(d.targetName)];
+    for (const [k, v] of sorted) parts.push(u16be(k), u16be(v.length), v);
+    return concat(parts);
   }
-  if (data.kind === 'https-alias') {
-    const t = encodeDomainLabels(data.targetName);
-    const out = new Uint8Array(2 + t.length + data.rawTail.length);
-    new DataView(out.buffer).setUint16(0, 0, false);
-    out.set(t, 2); out.set(data.rawTail, 2 + t.length);
-    return out;
-  }
-  if (data.kind === 'https') {
-    const t = encodeDomainLabels(data.targetName);
-    const map = new Map();
-    for (const p of data.params) map.set(p.key, p.value);
-    const sorted = Array.from(map.entries()).sort((a, b) => Number(a[0]) - Number(b[0]));
-
-    let paramsLen = 0;
-    for (const [, v] of sorted) paramsLen += 4 + v.length;
-    const out = new Uint8Array(2 + t.length + paramsLen), dv = new DataView(out.buffer);
-    dv.setUint16(0, data.svcPriority, false);
-    out.set(t, 2);
-    let offset = 2 + t.length;
-    for (const [key, val] of sorted) {
-      dv.setUint16(offset, key, false);
-      dv.setUint16(offset + 2, val.length, false);
-      out.set(val, offset + 4);
-      offset += 4 + val.length;
-    }
-    return out;
-  }
-  throw new Error('Unknown RDATA kind');
+  throw new Error('Unknown RDATA');
 }
 
-function serializeDnsMessage(msg) {
-  const chunks = [];
-  const hdr = new Uint8Array(12), hdv = new DataView(hdr.buffer);
-  hdv.setUint16(0, msg.id, false);
-  hdv.setUint16(2, msg.flags, false);
-  hdv.setUint16(4, msg.questions.length, false);
-  hdv.setUint16(6, msg.answers.length, false);
-  hdv.setUint16(8, msg.authorities.length, false);
-  hdv.setUint16(10, msg.additionals.length, false);
-  chunks.push(hdr);
-
-  for (const q of msg.questions) {
-    chunks.push(encodeDomainLabels(q.labels));
-    const qt = new Uint8Array(4), qv = new DataView(qt.buffer);
-    qv.setUint16(0, q.qtype, false);
-    qv.setUint16(2, q.qclass, false);
-    chunks.push(qt);
-  }
-
+function serializeDns(msg) {
+  const parts = [
+    u16be(msg.id), u16be(msg.flags),
+    u16be(msg.questions.length), u16be(msg.answers.length),
+    u16be(msg.authorities.length), u16be(msg.additionals.length)
+  ];
+  for (const q of msg.questions) parts.push(encodeLabels(q.labels), u16be(q.qtype), u16be(q.qclass));
   for (const list of [msg.answers, msg.authorities, msg.additionals]) {
     for (const rr of list) {
-      chunks.push(encodeDomainLabels(rr.name));
-      const rdata = encodeRData(rr.data);
-      if (rdata.length > 65535) throw new Error('RDATA > 65535');
-      const meta = new Uint8Array(10), mv = new DataView(meta.buffer);
-      mv.setUint16(0, rr.type, false);
-      mv.setUint16(2, rr.rrClass, false);
-      mv.setUint32(4, rr.ttl, false);
-      mv.setUint16(8, rdata.length, false);
-      chunks.push(meta, rdata);
+      const rd = encodeRData(rr.data);
+      if (rd.length > 65535) throw new Error('RDATA > 65535');
+      parts.push(encodeLabels(rr.name), u16be(rr.type), u16be(rr.rrClass), u32be(rr.ttl), u16be(rd.length), rd);
     }
   }
-
-  const result = concatBytes(chunks);
-  if (result.length > MAX_DNS_RESPONSE_BYTES) throw new Error('DNS message > 65535');
-  return result;
+  const out = concat(parts);
+  if (out.length > MAX_RESP_BYTES) throw new Error('DNS > 65535');
+  return out;
 }
 
-const buildDnsQueryPacket = (labels, qtype) => serializeDnsMessage({
-  id: 0, flags: 0x0100, questions: [{ labels, qtype, qclass: 1 }],
-  answers: [], authorities: [], additionals: []
+const buildQuery = (labels, qtype) => serializeDns({
+  id: 0, flags: 0x0100, questions: [{ labels, qtype, qclass: 1 }], answers: [], authorities: [], additionals: []
 });
 
-// =========================================================================
-// DYNAMIC CLOUDFLARE ECH & IP VERIFICATION ENGINE
-// =========================================================================
+const isValidAnswerMsg = (m, labels, qtype) =>
+  ((m.flags >> 15) & 1) === 1 && ((m.flags >> 9) & 1) === 0 && (m.flags & 0x0f) === 0 &&
+  m.questions.length === 1 && (qtype === undefined || m.questions[0].qtype === qtype) &&
+  labelsEqual(m.questions[0].labels, labels);
 
-function isValidEchConfigList(bytes) {
-  if (!bytes || bytes.length < 8) return false;
-  if (((bytes[0] << 8) | bytes[1]) + 2 !== bytes.length) return false;
-  let pos = 2, hasSupportedVersion = false;
+function isValidEchList(bytes) {
+  if (!bytes || bytes.length < 8 || ((bytes[0] << 8) | bytes[1]) + 2 !== bytes.length) return false;
+  let pos = 2, hasV13 = false;
   while (pos < bytes.length) {
     if (pos + 4 > bytes.length) return false;
-    const version = (bytes[pos] << 8) | bytes[pos + 1];
-    const cfgLen = (bytes[pos + 2] << 8) | bytes[pos + 3];
+    const ver = (bytes[pos] << 8) | bytes[pos + 1], len = (bytes[pos + 2] << 8) | bytes[pos + 3];
     pos += 4;
-    if (cfgLen === 0 || pos + cfgLen > bytes.length) return false;
-    if (version === 0xfe0d) hasSupportedVersion = true;
-    pos += cfgLen;
+    if (len === 0 || pos + len > bytes.length) return false;
+    if (ver === 0xfe0d) hasV13 = true;
+    pos += len;
   }
-  return pos === bytes.length && hasSupportedVersion;
+  return pos === bytes.length && hasV13;
 }
 
-async function queryDohRaw(endpoint, queryBytes, timeoutMs) {
-  const resp = await fetch(endpoint, {
+async function postDoh(queryBytes, timeoutMs) {
+  const resp = await fetch(UPSTREAM_DOH, {
     method: 'POST',
     redirect: 'manual',
-    headers: { 'Accept': 'application/dns-message', 'Content-Type': 'application/dns-message' },
+    headers: { Accept: 'application/dns-message', 'Content-Type': 'application/dns-message' },
     body: queryBytes,
     signal: AbortSignal.timeout(timeoutMs)
   });
   if (!resp.ok) {
     await resp.body?.cancel().catch(() => {});
-    throw new Error('Upstream non-200');
+    return { ok: false, status: resp.status >= 400 && resp.status < 500 ? 400 : 502, bytes: null };
   }
-  const bounded = await readBoundedBytes(resp.body, MIN_DNS_BYTES, MAX_DNS_RESPONSE_BYTES);
-  if (!bounded.ok || !bounded.bytes) throw new Error('Upstream bad body');
-  return bounded.bytes;
+  const ct = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (ct !== 'application/dns-message') {
+    await resp.body?.cancel().catch(() => {});
+    return { ok: false, status: 502, bytes: null };
+  }
+  const body = await readBounded(resp.body, MIN_DNS_BYTES, MAX_RESP_BYTES);
+  return body.ok ? { ok: true, status: 200, bytes: body.bytes } : { ok: false, status: 502, bytes: null };
 }
 
-async function getLiveCloudflareEch(deadlineMs) {
+async function getLiveEch(deadline) {
   const now = Date.now();
-  if (cachedEchBytes && now < cachedEchExpiresAt) {
-    return { bytes: cachedEchBytes, ttlSec: Math.max(1, Math.floor((cachedEchExpiresAt - now) / 1000)) };
+  if (cachedEch && now < cachedEchExp) {
+    return { bytes: cachedEch, ttlSec: Math.max(1, Math.floor((cachedEchExp - now) / 1000)) };
   }
-  const remainingMs = deadlineMs - now;
-  if (remainingMs < 250) return null;
+  const rem = deadline - now;
+  if (rem < 250) return null;
 
   if (!echInFlight) {
-    const fetchTimeout = Math.min(HELPER_TIMEOUT_MS, remainingMs);
+    const t = Math.min(HELPER_TIMEOUT_MS, rem);
     echInFlight = (async () => {
-      const targetLabels = asciiLabels('cloudflare-ech.com');
-      const rBytes = await queryDohRaw(ECH_SOURCE_DOH, buildDnsQueryPacket(targetLabels, 65), fetchTimeout);
-      const parsed = parseDnsMessage(rBytes, true);
-      if (((parsed.flags >> 15) & 1) !== 1 || ((parsed.flags >> 9) & 1) !== 0 ||
-          (parsed.flags & 0x0F) !== 0 || parsed.questions.length !== 1) {
-        throw new Error('Bad ECH upstream header');
-      }
+      const target = asciiLabels('cloudflare-ech.com');
+      const up = await postDoh(buildQuery(target, 65), t);
+      if (!up.ok) throw new Error('ECH upstream fail');
+      const parsed = parseDns(up.bytes, true);
+      if (!isValidAnswerMsg(parsed, target, 65)) throw new Error('Bad ECH hdr');
       for (const rr of parsed.answers) {
-        if (rr.type === 65 && rr.data.kind === 'https' && rr.data.svcPriority > 0 && labelsEqual(rr.name, targetLabels)) {
-          const echParam = rr.data.params.find(p => p.key === 5);
-          if (echParam && isValidEchConfigList(echParam.value)) {
+        if (rr.type === 65 && rr.data.kind === 'https' && rr.data.svcPriority > 0 && labelsEqual(rr.name, target)) {
+          const ech = rr.data.params.find(p => p.key === 5);
+          if (ech && isValidEchList(ech.value)) {
             const safeTtl = Math.max(10, Math.min(rr.ttl, ECH_CACHE_MAX_TTL_SEC));
-            cachedEchBytes = echParam.value;
-            cachedEchExpiresAt = Date.now() + safeTtl * 1000;
-            return { bytes: cachedEchBytes, ttlSec: safeTtl };
+            cachedEch = ech.value;
+            cachedEchExp = Date.now() + safeTtl * 1000;
+            return { bytes: cachedEch, ttlSec: safeTtl };
           }
         }
       }
-      throw new Error('No valid ECHConfigList');
+      throw new Error('No ECHConfigList');
     })().finally(() => { echInFlight = null; });
   }
-
   try { return await echInFlight; } catch { return null; }
 }
 
-function evaluateHttpsHints(params) {
-  let cfCount = 0, nonCfCount = 0, hasUnsafeIp = false;
+function evaluateHints(params) {
+  let cf = 0, nonCf = 0, unsafe = false;
   for (const p of params) {
-    if (p.key === 4) {
-      if (p.value.length === 0 || p.value.length % 4 !== 0) return { hasAnyHints: true, allHintsAreCf: false };
-      for (let i = 0; i < p.value.length; i += 4) {
-        const ip = p.value.subarray(i, i + 4);
-        if (!isPublicRoutableIPv4(ip)) hasUnsafeIp = true;
-        else if (isCloudflareIPv4(ip)) cfCount++;
-        else nonCfCount++;
-      }
-    } else if (p.key === 6) {
-      if (p.value.length === 0 || p.value.length % 16 !== 0) return { hasAnyHints: true, allHintsAreCf: false };
-      for (let i = 0; i < p.value.length; i += 16) {
-        const ip = p.value.subarray(i, i + 16);
-        if (!isPublicRoutableIPv6(ip)) hasUnsafeIp = true;
-        else if (isCloudflareIPv6(ip)) cfCount++;
-        else nonCfCount++;
-      }
+    if (p.key !== 4 && p.key !== 6) continue;
+    const step = p.key === 4 ? 4 : 16;
+    if (p.value.length === 0 || p.value.length % step !== 0) return { hasHints: true, allCf: false };
+    for (let i = 0; i < p.value.length; i += step) {
+      const ip = p.value.subarray(i, i + step);
+      const ok = p.key === 4 ? isPublicV4(ip) : isPublicV6(ip);
+      const isCf = p.key === 4 ? isCfV4(ip) : isCfV6(ip);
+      if (!ok) unsafe = true;
+      else if (isCf) cf++;
+      else nonCf++;
     }
   }
-  return {
-    hasAnyHints: cfCount > 0 || nonCfCount > 0 || hasUnsafeIp,
-    allHintsAreCf: !hasUnsafeIp && cfCount > 0 && nonCfCount === 0
-  };
+  return { hasHints: cf > 0 || nonCf > 0 || unsafe, allCf: !unsafe && cf > 0 && nonCf === 0 };
 }
 
-function collectCnameChain(startLabels, answers, maxTtl) {
-  let current = startLabels;
-  const chain = [], visited = new Set([labelsToKey(current)]);
+function collectCnames(start, answers, maxTtl) {
+  let cur = start;
+  const chain = [], seen = new Set([labelsKey(cur)]);
   for (let hops = 0; hops < 8; hops++) {
-    const next = answers.find(rr => rr.type === 5 && rr.data.kind === 'name' && labelsEqual(rr.name, current));
-    if (!next || next.data.kind !== 'name') break;
-    const targetKey = labelsToKey(next.data.target);
-    if (visited.has(targetKey)) break;
-    visited.add(targetKey);
+    const next = answers.find(rr => rr.type === 5 && rr.data.kind === 'name' && labelsEqual(rr.name, cur));
+    if (!next) break;
+    const key = labelsKey(next.data.target);
+    if (seen.has(key)) break;
+    seen.add(key);
     chain.push({ ...next, ttl: Math.min(next.ttl, maxTtl) });
-    current = next.data.target;
+    cur = next.data.target;
   }
-  return { owner: current, chain };
+  return { owner: cur, chain };
 }
 
-function parseAddressResponse(settled, targetLabels, rrType, expectedLen, maxTtl) {
-  /** @type {Uint8Array[]} */
+function parseAddrResp(settled, target, rrType, expectedLen, maxTtl) {
   const addrs = [];
-  /** @type {any[]} */
-  const emptyChain = [];
-  if (settled.status !== 'fulfilled') {
-    return { owner: /** @type {Uint8Array[] | null} */ (null), chain: emptyChain, addrs };
-  }
+  let minTtl = Infinity;
+  if (settled.status !== 'fulfilled' || !settled.value.ok) return { owner: null, chain: [], addrs, minTtl };
   try {
-    const m = parseDnsMessage(settled.value, true);
-    if (((m.flags >> 15) & 1) !== 1 || ((m.flags >> 9) & 1) !== 0 || (m.flags & 0x0F) !== 0 ||
-        m.questions.length !== 1 || !labelsEqual(m.questions[0].labels, targetLabels)) {
-      return { owner: /** @type {Uint8Array[] | null} */ (null), chain: emptyChain, addrs };
-    }
-    const { owner, chain } = collectCnameChain(targetLabels, m.answers, maxTtl);
+    const m = parseDns(settled.value.bytes, true);
+    if (!isValidAnswerMsg(m, target)) return { owner: null, chain: [], addrs, minTtl };
+    const { owner, chain } = collectCnames(target, m.answers, maxTtl);
     for (const rr of m.answers) {
       if (rr.type === rrType && rr.rrClass === 1 && rr.data.kind === 'raw' && rr.data.raw.length === expectedLen && labelsEqual(rr.name, owner)) {
         addrs.push(rr.data.raw);
+        if (rr.ttl < minTtl) minTtl = rr.ttl;
       }
     }
-    return { owner, chain, addrs };
+    return { owner, chain, addrs, minTtl };
   } catch {
-    return { owner: /** @type {Uint8Array[] | null} */ (null), chain: emptyChain, addrs };
+    return { owner: null, chain: [], addrs, minTtl };
   }
 }
 
-async function lookupCloudflareIps(targetLabels, deadlineMs, maxTtl) {
-  /** @type {Uint8Array[]} */
-  const emptyList = [];
-  /** @type {any[]} */
-  const emptyChain = [];
-  const empty = { allPublicIpsAreCf: false, v4Addrs: emptyList, v6Addrs: emptyList, cnameRecords: emptyChain, finalOwner: targetLabels };
-  const remainingMs = deadlineMs - Date.now();
-  if (remainingMs < 250) return empty;
-  const timeoutMs = Math.min(HELPER_TIMEOUT_MS, remainingMs);
+async function lookupCfIps(target, deadline, maxTtl) {
+  const empty = { allCf: false, v4: [], v6: [], cnames: [], owner: target, ttl: maxTtl };
+  const rem = deadline - Date.now();
+  if (rem < 250) return empty;
+  const t = Math.min(HELPER_TIMEOUT_MS, rem);
 
-  const [resV4, resV6] = await Promise.allSettled([
-    queryDohRaw(UPSTREAM_DOH, buildDnsQueryPacket(targetLabels, 1), timeoutMs),
-    queryDohRaw(UPSTREAM_DOH, buildDnsQueryPacket(targetLabels, 28), timeoutMs)
+  const [r4, r6] = await Promise.allSettled([
+    postDoh(buildQuery(target, 1), t),
+    postDoh(buildQuery(target, 28), t)
   ]);
+  const v4 = parseAddrResp(r4, target, 1, 4, maxTtl);
+  const v6 = parseAddrResp(r6, target, 28, 16, maxTtl);
+  const has4 = v4.chain.length > 0 || v4.addrs.length > 0;
+  const has6 = v6.chain.length > 0 || v6.addrs.length > 0;
+  if (has4 && has6 && v4.owner && v6.owner && !labelsEqual(v4.owner, v6.owner)) return empty;
 
-  const v4 = parseAddressResponse(resV4, targetLabels, 1, 4, maxTtl);
-  const v6 = parseAddressResponse(resV6, targetLabels, 28, 16, maxTtl);
-  const v4HasData = v4.chain.length > 0 || v4.addrs.length > 0;
-  const v6HasData = v6.chain.length > 0 || v6.addrs.length > 0;
-  if (v4HasData && v6HasData && v4.owner && v6.owner && !labelsEqual(v4.owner, v6.owner)) return empty;
-
-  let cfCount = 0, nonCfCount = 0, hasUnsafeIp = false;
-  for (const ip of v4.addrs) {
-    if (!isPublicRoutableIPv4(ip)) hasUnsafeIp = true;
-    else if (isCloudflareIPv4(ip)) cfCount++;
-    else nonCfCount++;
-  }
-  for (const ip of v6.addrs) {
-    if (!isPublicRoutableIPv6(ip)) hasUnsafeIp = true;
-    else if (isCloudflareIPv6(ip)) cfCount++;
-    else nonCfCount++;
-  }
+  let cf = 0, nonCf = 0, unsafe = false;
+  for (const ip of v4.addrs) (!isPublicV4(ip) ? (unsafe = true) : isCfV4(ip) ? cf++ : nonCf++);
+  for (const ip of v6.addrs) (!isPublicV6(ip) ? (unsafe = true) : isCfV6(ip) ? cf++ : nonCf++);
+  const minAddrTtl = Math.min(v4.minTtl, v6.minTtl);
 
   return {
-    allPublicIpsAreCf: !hasUnsafeIp && cfCount > 0 && nonCfCount === 0,
-    v4Addrs: v4.addrs,
-    v6Addrs: v6.addrs,
-    cnameRecords: v4.chain.length > 0 ? v4.chain : v6.chain,
-    finalOwner: (v4HasData ? v4.owner : (v6HasData ? v6.owner : null)) || targetLabels
+    allCf: !unsafe && cf > 0 && nonCf === 0,
+    v4: v4.addrs,
+    v6: v6.addrs,
+    cnames: v4.chain.length > 0 ? v4.chain : v6.chain,
+    owner: (has4 ? v4.owner : has6 ? v6.owner : null) || target,
+    ttl: Number.isFinite(minAddrTtl) ? Math.min(maxTtl, minAddrTtl) : maxTtl
   };
 }
 
-function reapplyEdnsPaddingIfNeeded(msg, hadPadding) {
-  if (!hadPadding) return serializeDnsMessage(msg);
-  const optRr = msg.additionals.find(rr => rr.type === 41 && rr.data.kind === 'opt');
-  if (!optRr || optRr.data.kind !== 'opt') return serializeDnsMessage(msg);
-  optRr.data.options = optRr.data.options.filter(o => o.code !== 12);
-  const baseBytes = serializeDnsMessage(msg);
-  const padLen = (EDNS_PAD_BLOCK_BYTES - ((baseBytes.length + 4) % EDNS_PAD_BLOCK_BYTES)) % EDNS_PAD_BLOCK_BYTES;
-  if (baseBytes.length + 4 + padLen <= MAX_DNS_RESPONSE_BYTES) {
-    optRr.data.options.push({ code: 12, value: new Uint8Array(padLen) });
-    return serializeDnsMessage(msg);
+// Preserve RFC 8467 468-byte block alignment if upstream originally padded the response.
+function reapplyPadding(msg, hadPadding) {
+  if (!hadPadding) return serializeDns(msg);
+  const opt = msg.additionals.find(rr => rr.type === 41 && rr.data.kind === 'opt');
+  if (!opt) return serializeDns(msg);
+  opt.data.options = opt.data.options.filter(o => o.code !== 12);
+  const base = serializeDns(msg);
+  const pad = (EDNS_PAD_BLOCK_BYTES - ((base.length + 4) % EDNS_PAD_BLOCK_BYTES)) % EDNS_PAD_BLOCK_BYTES;
+  if (base.length + 4 + pad <= MAX_RESP_BYTES) {
+    opt.data.options.push({ code: 12, value: new Uint8Array(pad) });
+    return serializeDns(msg);
   }
-  return baseBytes;
+  return base;
 }
 
-async function maybeInjectCloudflareEch(upstreamBytes, queryMeta, echPromise, deadlineMs) {
-  if (!queryMeta || queryMeta.qtype !== 65 || queryMeta.qclass !== 1) return upstreamBytes;
+async function injectEch(upstreamBytes, qMeta, echPromise, deadline) {
+  if (!qMeta || qMeta.qtype !== 65 || qMeta.qclass !== 1) return upstreamBytes;
 
   let msg;
-  try { msg = parseDnsMessage(upstreamBytes, true); } catch { return upstreamBytes; }
-  if (((msg.flags >> 15) & 1) !== 1 || ((msg.flags >> 9) & 1) !== 0 || (msg.flags & 0x0F) !== 0 ||
-      msg.questions.length !== 1 || msg.questions[0].qtype !== 65 || !labelsEqual(msg.questions[0].labels, queryMeta.labels)) {
-    return upstreamBytes;
-  }
+  try { msg = parseDns(upstreamBytes, true); } catch { return upstreamBytes; }
+  if (!isValidAnswerMsg(msg, qMeta.labels, 65)) return upstreamBytes;
 
-  const ech = await (echPromise || getLiveCloudflareEch(deadlineMs));
+  const ech = await (echPromise || getLiveEch(deadline));
   if (!ech) return upstreamBytes;
 
   const hadPadding = msg.additionals.some(rr => rr.type === 41 && rr.data.kind === 'opt' && rr.data.options.some(o => o.code === 12));
   let modified = false, hasServiceHttps = false;
-  const cfLookupMemo = new Map();
-  const cachedLookup = async targetLabels => {
-    const key = labelsToKey(targetLabels);
-    if (!cfLookupMemo.has(key)) cfLookupMemo.set(key, await lookupCloudflareIps(targetLabels, deadlineMs, ech.ttlSec));
-    return cfLookupMemo.get(key);
+  const memo = new Map();
+  const lookup = async labels => {
+    const k = labelsKey(labels);
+    if (!memo.has(k)) memo.set(k, await lookupCfIps(labels, deadline, ech.ttlSec));
+    return memo.get(k);
   };
-  const canonicalQueryOwner = collectCnameChain(queryMeta.labels, msg.answers, 0xFFFFFFFF).owner;
 
   for (const rr of msg.answers) {
     if (rr.type === 65 && rr.data.kind === 'https' && rr.data.svcPriority > 0) {
       hasServiceHttps = true;
       if (rr.data.params.some(p => p.key === 5)) continue;
-      const hintCheck = evaluateHttpsHints(rr.data.params);
-      const belongsToCf = hintCheck.hasAnyHints
-        ? hintCheck.allHintsAreCf
-        : (await cachedLookup(rr.data.targetName.length > 0 ? rr.data.targetName : canonicalQueryOwner)).allPublicIpsAreCf;
-      if (belongsToCf) {
+      const hints = evaluateHints(rr.data.params);
+      // RFC 9460 §2.5.2: root TargetName (".") resolves relative to the RR's own owner name.
+      const target = rr.data.targetName.length > 0 ? rr.data.targetName : rr.name;
+      const isCf = hints.hasHints ? hints.allCf : (await lookup(target)).allCf;
+      if (isCf) {
         rr.data.params.push({ key: 5, value: ech.bytes });
         rr.ttl = Math.min(rr.ttl, ech.ttlSec);
         modified = true;
@@ -787,16 +615,14 @@ async function maybeInjectCloudflareEch(upstreamBytes, queryMeta, echPromise, de
   }
 
   if (!hasServiceHttps && !msg.answers.some(rr => rr.type === 65 && rr.data.kind === 'https-alias')) {
-    const lookup = await cachedLookup(canonicalQueryOwner);
-    if (lookup.allPublicIpsAreCf) {
-      for (const c of lookup.cnameRecords) msg.answers.push(c);
+    const canonOwner = collectCnames(qMeta.labels, msg.answers, 0xffffffff).owner;
+    const res = await lookup(canonOwner);
+    if (res.allCf) {
+      msg.answers.push(...res.cnames);
       const params = [{ key: 1, value: new Uint8Array([0x02, 0x68, 0x32]) }, { key: 5, value: ech.bytes }];
-      if (lookup.v4Addrs.length > 0) params.push({ key: 4, value: concatBytes(lookup.v4Addrs) });
-      if (lookup.v6Addrs.length > 0) params.push({ key: 6, value: concatBytes(lookup.v6Addrs) });
-      msg.answers.push({
-        name: lookup.finalOwner, type: 65, rrClass: 1, ttl: ech.ttlSec,
-        data: { kind: 'https', svcPriority: 1, targetName: [], params }
-      });
+      if (res.v4.length > 0) params.push({ key: 4, value: concat(res.v4) });
+      if (res.v6.length > 0) params.push({ key: 6, value: concat(res.v6) });
+      msg.answers.push({ name: res.owner, type: 65, rrClass: 1, ttl: res.ttl, data: { kind: 'https', svcPriority: 1, targetName: [], params } });
       msg.authorities = [];
       modified = true;
     }
@@ -804,132 +630,88 @@ async function maybeInjectCloudflareEch(upstreamBytes, queryMeta, echPromise, de
 
   if (!modified) return upstreamBytes;
 
+  // Clear AD bit and strip DNSSEC RRs because mutating HTTPS answers invalidates upstream signatures.
   msg.flags &= ~0x0020;
   msg.answers = msg.answers.filter(rr => !DNSSEC_RRS.has(rr.type));
   msg.authorities = msg.authorities.filter(rr => !DNSSEC_RRS.has(rr.type));
   msg.additionals = msg.additionals.filter(rr => !DNSSEC_RRS.has(rr.type));
 
-  try { return reapplyEdnsPaddingIfNeeded(msg, hadPadding); } catch { return upstreamBytes; }
+  try { return reapplyPadding(msg, hadPadding); } catch { return upstreamBytes; }
 }
-
-// =========================================================================
-// EDGE GATEWAY ENTRYPOINT
-// =========================================================================
 
 export default {
   async fetch(request, env) {
-    let isAuthenticated = false;
-
+    let authed = false;
     try {
       const url = new URL(request.url);
+      if (url.protocol !== 'https:') return deny();
 
-      // --- GATE 0: Fail-Closed Transport & Secret Guard ---
-      if (url.protocol !== 'https:') return stealthNotFound();
-      const cfProps = /** @type {any} */ (request).cf;
-      if (cfProps) {
-        const tlsVersion = cfProps.tlsVersion;
-        const tlsAllowed = STRICT_TLS13_ONLY ? tlsVersion === 'TLSv1.3' : (tlsVersion === 'TLSv1.3' || tlsVersion === 'TLSv1.2');
-        if (!tlsAllowed) return stealthNotFound();
+      const cf = request.cf;
+      if (cf) {
+        const v = cf.tlsVersion;
+        if (!(STRICT_TLS13_ONLY ? v === 'TLSv1.3' : (v === 'TLSv1.3' || v === 'TLSv1.2'))) return deny();
       }
 
-      const primarySecret = env?.AUTH_TOKEN;
-      if (typeof primarySecret !== 'string' || primarySecret.length < MIN_TOKEN_LENGTH) return stealthNotFound();
+      const primary = env?.AUTH_TOKEN;
+      if (typeof primary !== 'string' || primary.length < MIN_TOKEN_LEN) return deny();
+      const nextRaw = env?.AUTH_TOKEN_NEXT;
+      const next = typeof nextRaw === 'string' && nextRaw.length >= MIN_TOKEN_LEN ? nextRaw : null;
 
-      const nextSecretRaw = env?.AUTH_TOKEN_NEXT;
-      const nextSecret = typeof nextSecretRaw === 'string' && nextSecretRaw.length >= MIN_TOKEN_LENGTH ? nextSecretRaw : null;
+      // Always execute verifyToken so missing headers or wrong paths match invalid-token timing.
+      const headerToken = extractToken(request.headers.get('authorization'));
+      const authOk = await verifyToken(url.pathname === '/dns-query' ? headerToken : null, primary, next);
 
-      // --- GATE 1 & 2: Constant-Time Auth (Path &/or Header) + Geo-Fence ---
-      const pathMatch = PATH_WITH_TOKEN_REGEX.exec(url.pathname);
-      const pathToken = pathMatch ? pathMatch[1] : null;
-      const isBareDohPath = url.pathname === '/dns-query';
-      const headerToken = extractAuthHeaderToken(request.headers.get('authorization'));
-
-      let authPassed = false;
-      if (pathToken !== null && headerToken !== null) {
-        const [pOk, hOk] = await Promise.all([
-          constantTimeVerifyAny(pathToken, primarySecret, nextSecret),
-          constantTimeVerifyAny(headerToken, primarySecret, nextSecret)
-        ]);
-        authPassed = pOk && hOk;
-      } else if (pathToken !== null) {
-        authPassed = await constantTimeVerifyAny(pathToken, primarySecret, nextSecret);
-      } else if (isBareDohPath && headerToken !== null) {
-        authPassed = await constantTimeVerifyAny(headerToken, primarySecret, nextSecret);
-      } else {
-        await constantTimeVerifyAny(null, primarySecret, nextSecret);
+      let countryOk = true;
+      const allowedRaw = env?.ALLOWED_COUNTRIES;
+      if (typeof allowedRaw === 'string' && allowedRaw.trim().length > 0) {
+        const list = allowedRaw.split(',').map(c => c.trim().toUpperCase()).filter(Boolean);
+        const country = String(cf?.country || '').toUpperCase();
+        if (list.length > 0 && (!country || !list.includes(country))) countryOk = false;
       }
 
-      const clientCountry = String(cfProps?.country || '').toUpperCase();
-      const allowedCountriesRaw = env?.ALLOWED_COUNTRIES;
-      let countryAllowed = true;
-      if (typeof allowedCountriesRaw === 'string' && allowedCountriesRaw.trim().length > 0) {
-        const countryList = allowedCountriesRaw.split(',').map(c => c.trim().toUpperCase()).filter(Boolean);
-        if (countryList.length > 0 && (!clientCountry || !countryList.includes(clientCountry))) countryAllowed = false;
+      if (!authOk || !countryOk) return deny();
+      authed = true;
+
+      if ((STRICT_POST_ONLY && request.method !== 'POST') || (request.method !== 'GET' && request.method !== 'POST')) {
+        return reply('Method Not Allowed', 405);
       }
 
-      if (!authPassed || !countryAllowed) return stealthNotFound();
-      isAuthenticated = true;
-
-      // --- GATE 3: Strict RFC 8484 & DNS Wire Validation ---
-      if (STRICT_POST_ONLY && request.method !== 'POST') return secureResponse('Method Not Allowed', { status: 405 });
-      if (request.method !== 'GET' && request.method !== 'POST') return secureResponse('Method Not Allowed', { status: 405 });
-
-      /** @type {Uint8Array | null} */
-      let rawQueryBytes = null;
+      let rawQuery = null;
       if (request.method === 'GET') {
         const dnsParams = url.searchParams.getAll('dns');
-        if (dnsParams.length !== 1 || !BASE64URL_DNS_REGEX.test(dnsParams[0])) return secureResponse('Bad Request', { status: 400 });
-        rawQueryBytes = decodeBase64Url(dnsParams[0]);
-        if (!rawQueryBytes) return secureResponse('Bad Request', { status: 400 });
+        if (dnsParams.length !== 1 || !BASE64URL_DNS_RE.test(dnsParams[0])) return reply('Bad Request', 400);
+        rawQuery = decodeBase64Url(dnsParams[0]);
+        if (!rawQuery) return reply('Bad Request', 400);
       } else {
-        const contentType = (request.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-        if (contentType !== 'application/dns-message') return secureResponse('Unsupported Media Type', { status: 415 });
+        const ct = (request.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        if (ct !== 'application/dns-message') return reply('Unsupported Media Type', 415);
 
-        const clHeader = request.headers.get('content-length');
-        if (clHeader !== null) {
-          const cl = Number(clHeader.trim());
-          if (clHeader.trim() === '' || !Number.isInteger(cl) || cl < 0 || cl < MIN_DNS_BYTES) return secureResponse('Bad Request', { status: 400 });
-          if (cl > MAX_DNS_BYTES) return secureResponse('Payload Too Large', { status: 413 });
+        const clRaw = request.headers.get('content-length');
+        if (clRaw !== null) {
+          const cl = Number(clRaw.trim());
+          if (clRaw.trim() === '' || !Number.isInteger(cl) || cl < MIN_DNS_BYTES) return reply('Bad Request', 400);
+          if (cl > MAX_DNS_BYTES) return reply('Payload Too Large', 413);
         }
 
-        const readRes = await readBoundedBytes(request.body, MIN_DNS_BYTES, MAX_DNS_BYTES);
-        if (!readRes.ok || !readRes.bytes) return secureResponse(readRes.status === 413 ? 'Payload Too Large' : 'Bad Request', { status: readRes.status });
-        rawQueryBytes = readRes.bytes;
+        const body = await readBounded(request.body, MIN_DNS_BYTES, MAX_DNS_BYTES);
+        if (!body.ok || !body.bytes) return reply(body.status === 413 ? 'Payload Too Large' : 'Bad Request', body.status);
+        rawQuery = body.bytes;
       }
 
-      const queryMeta = validateInboundDnsQuery(rawQueryBytes);
-      if (!queryMeta) return secureResponse('Bad Request', { status: 400 });
+      const queryMeta = parseInboundQuery(rawQuery);
+      if (!queryMeta) return reply('Bad Request', 400);
 
-      // --- FORWARD: Normalized POST + Parallel ECH Warmup ---
-      const deadlineMs = Date.now() + TOTAL_BUDGET_MS;
-      const echPromise = (queryMeta.qtype === 65 && queryMeta.qclass === 1) ? getLiveCloudflareEch(deadlineMs).catch(() => null) : null;
-      const primaryTimeout = Math.min(PRIMARY_TIMEOUT_MS, Math.max(400, deadlineMs - Date.now()));
+      const deadline = Date.now() + TOTAL_BUDGET_MS;
+      const echPromise = (queryMeta.qtype === 65 && queryMeta.qclass === 1) ? getLiveEch(deadline).catch(() => null) : null;
+      const up = await postDoh(rawQuery, Math.min(PRIMARY_TIMEOUT_MS, Math.max(400, deadline - Date.now())));
+      if (!up.ok) return reply(up.status === 400 ? 'Upstream Error' : 'Bad Gateway', up.status);
 
-      const upstreamResponse = await fetch(UPSTREAM_DOH, {
-        method: 'POST',
-        redirect: 'manual',
-        headers: { 'Accept': 'application/dns-message', 'Content-Type': 'application/dns-message' },
-        body: rawQueryBytes,
-        signal: AbortSignal.timeout(primaryTimeout)
-      });
-
-      if (!upstreamResponse.ok) {
-        await upstreamResponse.body?.cancel().catch(() => {});
-        return secureResponse('Upstream Error', {
-          status: upstreamResponse.status >= 400 && upstreamResponse.status < 500 ? 400 : 502
-        });
-      }
-
-      const respRead = await readBoundedBytes(upstreamResponse.body, MIN_DNS_BYTES, MAX_DNS_RESPONSE_BYTES);
-      if (!respRead.ok || !respRead.bytes) return secureResponse('Bad Gateway', { status: 502 });
-
-      const finalBytes = await maybeInjectCloudflareEch(respRead.bytes, queryMeta, echPromise, deadlineMs);
-
-      return secureResponse(finalBytes, { status: 200, headers: { 'Content-Type': 'application/dns-message' } });
+      const finalBytes = await injectEch(up.bytes, queryMeta, echPromise, deadline);
+      return reply(finalBytes, 200, 'application/dns-message');
     } catch (err) {
-      if (!isAuthenticated) return stealthNotFound();
-      const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
-      return secureResponse(isTimeout ? 'Gateway Timeout' : 'Bad Gateway', { status: isTimeout ? 504 : 502 });
+      if (!authed) return deny();
+      const timeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      return reply(timeout ? 'Gateway Timeout' : 'Bad Gateway', timeout ? 504 : 502);
     }
   }
 };
