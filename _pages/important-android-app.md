@@ -91,6 +91,9 @@ permalink: /important-android-app/
 - [Network Scanner](https://f-droid.org/packages/com.networkscanner.app)
 - OONI Probe
 - PCAPdroid
+- Shizuku-next
+- Termux (F-droid or direct github releases)
+- FX Micro (from XDA)
 
 ### laptop app on linuxmint:
 
