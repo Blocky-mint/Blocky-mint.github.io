@@ -1,4 +1,4 @@
-Report:    inxi-style (-z local-PII redacted | -FxxxZ target/ISP/subnet unredacted)
+Report: local-PII redacted | SP/ISP/NAP unredacted
 
 System-Local (-z PII-Shielded):
   User/Host: <redacted> OS: Linux Mint / Ubuntu 24.04 base
