@@ -35,7 +35,9 @@ const DEFAULT_CF_DONORS = [
 const ECH_CACHE_MAX_TTL_SEC = 300;
 const ECH_STALE_GRACE_SEC = 1800;
 const ECH_FALLBACK_TTL_SEC = 15;
+const ECH_FAILURE_BACKOFF_MS = 10000;
 const EDNS_PAD_BLOCK_BYTES = 468;
+const RATE_LIMITER_BINDING = ''; // Leave empty to auto-detect any binding on env with .limit()
 
 const ALPN_H3_H2 = new Uint8Array([0x02, 0x68, 0x33, 0x02, 0x68, 0x32]); // h3,h2
 const ALPN_H2 = new Uint8Array([0x02, 0x68, 0x32]);                      // h2
@@ -193,7 +195,7 @@ const isBadV4 = v4Matcher([
 const isBadV6 = v6Matcher([
   ['00000000000000000000000000000000', 128], ['00000000000000000000000000000001', 128],
   ['00000000000000000000ffff', 96], ['0100000000000000', 64], ['20010db8', 32],
-  ['fc00', 7], ['fe80', 10], ['ff', 8]
+  ['0064ff9b', 96], ['2002', 16], ['fc00', 7], ['fe80', 10], ['ff', 8]
 ]);
 const isPublicV4 = b => Boolean(b && b.length === 4 && !isBadV4(b));
 const isPublicV6 = b => Boolean(b && b.length === 16 && !isBadV6(b));
@@ -201,10 +203,40 @@ const isPublicV6 = b => Boolean(b && b.length === 16 && !isBadV6(b));
 const donorCaches = new Map();
 const staticConfigCache = new Map();
 let cachedCustomRules = { raw: null, rules: [] };
+let cachedLimiterKey = null;
 
 const reply = (body, status = 200, type = 'text/plain; charset=utf-8') =>
   new Response(body, { status, headers: { ...HEADERS, 'Content-Type': type } });
 const deny = () => reply('Not Found', 404);
+const tooMany = () => new Response('Too Many Requests', {
+  status: 429,
+  headers: { ...HEADERS, 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '10' }
+});
+
+function findRateLimiter(env) {
+  if (!env || typeof env !== 'object') return null;
+  if (RATE_LIMITER_BINDING) {
+    const b = env[RATE_LIMITER_BINDING];
+    return typeof b?.limit === 'function' ? b : null;
+  }
+  if (cachedLimiterKey && typeof env[cachedLimiterKey]?.limit === 'function') return env[cachedLimiterKey];
+  try {
+    for (const k of Object.keys(env)) {
+      if (typeof env[k]?.limit === 'function') {
+        cachedLimiterKey = k;
+        return env[k];
+      }
+    }
+  } catch {}
+  return null;
+}
+
+async function checkRateLimit(request, env) {
+  const limiter = findRateLimiter(env);
+  if (!limiter) return true;
+  const key = (request.headers.get('cf-connecting-ip') || '').trim().slice(0, 64) || 'unknown';
+  try { return (await limiter.limit({ key }))?.success !== false; } catch { return true; }
+}
 
 async function timingSafeEqual(aBuf, bBuf) {
   const a = new Uint8Array(aBuf), b = new Uint8Array(bBuf);
@@ -238,7 +270,7 @@ function extractToken(header) {
   const trimmed = header.trim();
   if (!trimmed) return null;
   const bearer = /^Bearer\s+(.+)$/i.exec(trimmed);
-  return bearer ? bearer[1].trim() : trimmed;
+  return bearer ? (bearer[1].trim() || null) : trimmed;
 }
 
 function decodeBase64Url(s) {
@@ -291,8 +323,9 @@ async function readBounded(stream, minBytes, maxBytes) {
       }
       chunks.push(value);
     }
-  } catch {
-    return { ok: false, status: 400, bytes: null };
+  } catch (err) {
+    const t = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    return { ok: false, status: t ? 504 : 400, bytes: null };
   } finally {
     try { reader.releaseLock(); } catch {}
   }
@@ -493,7 +526,7 @@ function parseInboundQuery(buf) {
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const f = view.getUint16(2, false);
   const qd = view.getUint16(4, false), an = view.getUint16(6, false), ns = view.getUint16(8, false), ar = view.getUint16(10, false);
-  if ((f & 0xf84f) !== 0 || qd !== 1 || an !== 0 || ns !== 0 || ar > 1) return null;
+  if ((f & 0xfe4f) !== 0 || qd !== 1 || an !== 0 || ns !== 0 || ar > 1) return null;
   try {
     const msg = parseDns(buf, true);
     const opt = ar === 1 ? msg.additionals[0] : null;
@@ -763,7 +796,7 @@ async function postDoh(queryBytes, timeoutMs, dohUrl = UPSTREAM_DOH) {
     return { ok: false, status: 502, bytes: null };
   }
   const body = await readBounded(resp.body, MIN_DNS_BYTES, MAX_RESP_BYTES);
-  return body.ok ? { ok: true, status: 200, bytes: body.bytes } : { ok: false, status: 502, bytes: null };
+  return body.ok ? { ok: true, status: 200, bytes: body.bytes } : { ok: false, status: body.status === 504 ? 504 : 502, bytes: null };
 }
 
 async function queryDonorHttps(donorHost, dohUrl, echDeadline, expectedPublicName) {
@@ -798,7 +831,7 @@ async function queryDonorHttps(donorHost, dohUrl, echDeadline, expectedPublicNam
     for (const rr of parsed.answers) {
       const ownerMatch = labelsEqual(rr.name, target) || labelsEqual(rr.name, canon.owner) ||
         (alias && labelsEqual(rr.name, alias.data.targetName));
-      if (rr.type === 65 && rr.data.kind === 'https' && rr.data.svcPriority > 0 && ownerMatch) {
+      if (rr.type === 65 && rr.rrClass === 1 && rr.data.kind === 'https' && rr.data.svcPriority > 0 && ownerMatch) {
         const ech = rr.data.params.find(p => p.key === 5);
         if (ech && isValidEchList(ech.value, expectedPublicName)) {
           const safeTtl = Math.max(10, Math.min(rr.ttl, ECH_CACHE_MAX_TTL_SEC));
@@ -820,15 +853,15 @@ async function queryDonorHttps(donorHost, dohUrl, echDeadline, expectedPublicNam
 function getDonorState(cacheKey) {
   let st = donorCaches.get(cacheKey);
   if (!st) {
-    st = { bytes: null, exp: 0, staleBytes: null, staleExp: 0, inFlight: null };
+    st = { bytes: null, exp: 0, staleBytes: null, staleExp: 0, retryAfter: 0 };
     if (donorCaches.size > 32) donorCaches.clear();
     donorCaches.set(cacheKey, st);
   }
   return st;
 }
 
-async function resolveLiveEchFor(st, donors, expectedPublicName) {
-  const echDeadline = Date.now() + HELPER_TIMEOUT_MS;
+async function resolveLiveEchFor(st, donors, expectedPublicName, budgetMs) {
+  const echDeadline = Date.now() + budgetMs;
   for (const dohUrl of ECH_DOH_UPSTREAMS) {
     for (const donor of donors) {
       if (echDeadline - Date.now() < 150) return null;
@@ -839,6 +872,7 @@ async function resolveLiveEchFor(st, donors, expectedPublicName) {
         st.exp = now + res.ech.ttlSec * 1000;
         st.staleBytes = res.ech.bytes;
         st.staleExp = now + ECH_STALE_GRACE_SEC * 1000;
+        st.retryAfter = 0;
         return res.ech;
       }
       if (!res.transportOk) break;
@@ -847,7 +881,7 @@ async function resolveLiveEchFor(st, donors, expectedPublicName) {
   return null;
 }
 
-async function getLiveProviderEch(cacheKey, donors, expectedPublicName, fallbackBytes, deadline, ctx) {
+async function getLiveProviderEch(cacheKey, donors, expectedPublicName, fallbackBytes, deadline) {
   const st = getDonorState(cacheKey);
   const now = Date.now();
   if (st.bytes && now < st.exp) {
@@ -860,38 +894,31 @@ async function getLiveProviderEch(cacheKey, donors, expectedPublicName, fallback
     return fallbackBytes ? { bytes: fallbackBytes, ttlSec: ECH_FALLBACK_TTL_SEC } : null;
   };
 
-  if (!donors || donors.length === 0 || (deadline - now) < 250) return fallback();
+  if (!donors || donors.length === 0 || now < st.retryAfter || (deadline - now) < 250) return fallback();
 
-  if (!st.inFlight) {
-    const p = resolveLiveEchFor(st, donors, expectedPublicName).finally(() => {
-      if (st.inFlight === p) st.inFlight = null;
-    });
-    st.inFlight = p;
-    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p.catch(() => {}));
-  }
-
-  const waitMs = Math.max(1, deadline - Date.now());
+  const budgetMs = Math.min(HELPER_TIMEOUT_MS, deadline - now);
   let timer = null;
   try {
     const res = await Promise.race([
-      st.inFlight,
-      new Promise(resolve => { timer = setTimeout(() => resolve(null), waitMs); })
+      resolveLiveEchFor(st, donors, expectedPublicName, budgetMs),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), budgetMs); })
     ]);
+    if (!res) st.retryAfter = Date.now() + ECH_FAILURE_BACKOFF_MS;
     return res || fallback();
   } catch {
+    st.retryAfter = Date.now() + ECH_FAILURE_BACKOFF_MS;
     return fallback();
   } finally {
     if (timer !== null) clearTimeout(timer);
   }
 }
 
-const getLiveCfEch = (deadline, env, ctx) => getLiveProviderEch(
+const getLiveCfEch = (deadline, env) => getLiveProviderEch(
   'cf',
   getCfDonorHosts(env),
   'cloudflare-ech.com',
   getValidatedStaticEch(env?.ECH_FALLBACK_CONFIG, 'cloudflare-ech.com'),
-  deadline,
-  ctx
+  deadline
 );
 
 function hintsAllPublic(params) {
@@ -943,7 +970,7 @@ function collectCnames(start, answers, maxTtl, initialSeen = null) {
   const seen = new Set(initialSeen ? initialSeen : []);
   seen.add(labelsKey(cur));
   for (let hops = 0; hops < 8; hops++) {
-    const next = answers.find(rr => rr.type === 5 && rr.data.kind === 'name' && labelsEqual(rr.name, cur));
+    const next = answers.find(rr => rr.type === 5 && rr.rrClass === 1 && rr.data.kind === 'name' && labelsEqual(rr.name, cur));
     if (!next) break;
     const key = labelsKey(next.data.target);
     if (seen.has(key)) break;
@@ -1019,13 +1046,13 @@ function reapplyPadding(msg, shouldPad) {
 const ESA_SUFFIX_LABELS = ESA_CNAME_SUFFIXES.map(asciiLabels);
 const DEFLECT_SUFFIX_LABELS = DEFLECT_DOMAIN_SUFFIXES.map(asciiLabels);
 
-async function resolveProviderForTarget(nameChainLabels, addrRes, env, deadline, ctx, cfEchPromise) {
+async function resolveProviderForTarget(nameChainLabels, addrRes, env, deadline, cfEchPromise) {
   const extras = getEnabledExtras(env);
   const customRules = getCustomEchRules(env);
 
   // 1. Cloudflare always takes priority
   if (addrRes && addrsMatchAll(addrRes.v4, addrRes.v6, isCfV4, isCfV6)) {
-    const ech = await (cfEchPromise || getLiveCfEch(deadline, env, ctx));
+    const ech = await (cfEchPromise || getLiveCfEch(deadline, env));
     if (ech) return { ech, alpnBytes: SYNTHETIC_CF_ALPN };
   }
 
@@ -1037,7 +1064,7 @@ async function resolveProviderForTarget(nameChainLabels, addrRes, env, deadline,
     if (!domainHit && !cnameHit && !ipHit) continue;
     if (addrRes && !addrsAllPublic(addrRes.v4, addrRes.v6)) continue;
 
-    const ech = await getLiveProviderEch(rule.id, rule.donors, rule.publicName, rule.staticEch, deadline, ctx);
+    const ech = await getLiveProviderEch(rule.id, rule.donors, rule.publicName, rule.staticEch, deadline);
     if (ech) return { ech, alpnBytes: rule.alpnBytes };
   }
 
@@ -1063,8 +1090,7 @@ async function resolveProviderForTarget(nameChainLabels, addrRes, env, deadline,
         ['deflect.ca'],
         'deflect.website',
         getValidatedStaticEch(env?.DEFLECT_ECH_CONFIG, 'deflect.website'),
-        deadline,
-        ctx
+        deadline
       );
       if (ech) return { ech, alpnBytes: ALPN_H3_H2 };
     }
@@ -1073,10 +1099,10 @@ async function resolveProviderForTarget(nameChainLabels, addrRes, env, deadline,
   return null;
 }
 
-async function resolveProviderFromHints(params, nameChainLabels, env, deadline, ctx, cfEchPromise) {
+async function resolveProviderFromHints(params, nameChainLabels, env, deadline, cfEchPromise) {
   const cfHint = evaluateHints(params, isCfV4, isCfV6);
   if (cfHint.allMatch) {
-    const ech = await (cfEchPromise || getLiveCfEch(deadline, env, ctx));
+    const ech = await (cfEchPromise || getLiveCfEch(deadline, env));
     if (ech) return { ech };
   }
 
@@ -1090,7 +1116,7 @@ async function resolveProviderFromHints(params, nameChainLabels, env, deadline, 
     );
     const ipMatch = rule.ipRules.hasCidrs && evaluateHints(params, rule.ipRules.matchV4, rule.ipRules.matchV6).allMatch;
     if (nameMatch || ipMatch) {
-      const ech = await getLiveProviderEch(rule.id, rule.donors, rule.publicName, rule.staticEch, deadline, ctx);
+      const ech = await getLiveProviderEch(rule.id, rule.donors, rule.publicName, rule.staticEch, deadline);
       if (ech) return { ech };
     }
   }
@@ -1111,8 +1137,7 @@ async function resolveProviderFromHints(params, nameChainLabels, env, deadline, 
       ['deflect.ca'],
       'deflect.website',
       getValidatedStaticEch(env?.DEFLECT_ECH_CONFIG, 'deflect.website'),
-      deadline,
-      ctx
+      deadline
     );
     if (ech) return { ech };
   }
@@ -1120,7 +1145,7 @@ async function resolveProviderFromHints(params, nameChainLabels, env, deadline, 
   return null;
 }
 
-async function injectEch(upstreamBytes, qMeta, cfEchPromise, deadline, env, ctx) {
+async function injectEch(upstreamBytes, qMeta, cfEchPromise, deadline, env) {
   if (!qMeta || qMeta.qtype !== 65 || qMeta.qclass !== 1) return upstreamBytes;
 
   let msg;
@@ -1138,7 +1163,7 @@ async function injectEch(upstreamBytes, qMeta, cfEchPromise, deadline, env, ctx)
   };
 
   for (const rr of msg.answers) {
-    if (rr.type === 65 && rr.data.kind === 'https' && rr.data.svcPriority > 0) {
+    if (rr.type === 65 && rr.rrClass === 1 && rr.data.kind === 'https' && rr.data.svcPriority > 0) {
       hasServiceHttps = true;
       if (rr.data.params.some(p => p.key === 5)) continue;
 
@@ -1149,11 +1174,11 @@ async function injectEch(upstreamBytes, qMeta, cfEchPromise, deadline, env, ctx)
 
       let match = null;
       if (hasAnyHints) {
-        match = await resolveProviderFromHints(rr.data.params, baseNames, env, deadline, ctx, cfEchPromise);
+        match = await resolveProviderFromHints(rr.data.params, baseNames, env, deadline, cfEchPromise);
       } else {
         const addrRes = await lookup(target);
         const chainNames = [...baseNames, addrRes.owner, ...addrRes.cnames.map(c => c.data.target)];
-        match = await resolveProviderForTarget(chainNames, addrRes, env, deadline, ctx, cfEchPromise);
+        match = await resolveProviderForTarget(chainNames, addrRes, env, deadline, cfEchPromise);
       }
 
       if (match) {
@@ -1172,7 +1197,7 @@ async function injectEch(upstreamBytes, qMeta, cfEchPromise, deadline, env, ctx)
       ...addrRes.cnames.map(c => c.data.target),
       addrRes.owner
     ];
-    const match = await resolveProviderForTarget(chainNames, addrRes, env, deadline, ctx, cfEchPromise);
+    const match = await resolveProviderForTarget(chainNames, addrRes, env, deadline, cfEchPromise);
     if (match && addrRes.ok) {
       const ttl = Math.min(addrRes.ttl, match.ech.ttlSec);
       for (const cn of addrRes.cnames) msg.answers.push({ ...cn, ttl: Math.min(cn.ttl, match.ech.ttlSec) });
@@ -1196,12 +1221,12 @@ async function injectEch(upstreamBytes, qMeta, cfEchPromise, deadline, env, ctx)
   try { return reapplyPadding(msg, hadPadding || qMeta.clientHasPad); } catch { return upstreamBytes; }
 }
 
-async function handleBootstrap(url, env, ctx) {
+async function handleBootstrap(url, env) {
   const deadline = Date.now() + TOTAL_BUDGET_MS;
   const hostLabels = asciiLabels(url.hostname.toLowerCase());
   const donorLabels = asciiLabels('cloudflare-ech.com');
   const [ech, hostAddrs, donorAddrs] = await Promise.all([
-    getLiveCfEch(deadline, env, ctx),
+    getLiveCfEch(deadline, env),
     lookupTargetAddrs(hostLabels, deadline),
     lookupTargetAddrs(donorLabels, deadline)
   ]);
@@ -1225,7 +1250,7 @@ async function handleBootstrap(url, env, ctx) {
 }
 
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, env) {
     let authed = false;
     try {
       const url = new URL(request.url);
@@ -1236,6 +1261,8 @@ export default {
         const v = cf.tlsVersion;
         if (!(STRICT_TLS13_ONLY ? v === 'TLSv1.3' : (v === 'TLSv1.3' || v === 'TLSv1.2'))) return deny();
       }
+
+      if (!(await checkRateLimit(request, env))) return tooMany();
 
       const primary = env?.AUTH_TOKEN;
       if (typeof primary !== 'string' || primary.length < MIN_TOKEN_LEN) return deny();
@@ -1262,7 +1289,7 @@ export default {
 
       if (bootstrapEnabled && url.pathname === BOOTSTRAP_PATH) {
         if (request.method !== 'GET') return reply('Method Not Allowed', 405);
-        return await handleBootstrap(url, env, ctx);
+        return await handleBootstrap(url, env);
       }
 
       if ((STRICT_POST_ONLY && request.method !== 'POST') || (request.method !== 'GET' && request.method !== 'POST')) {
@@ -1295,11 +1322,11 @@ export default {
       if (!queryMeta) return reply('Bad Request', 400);
 
       const deadline = Date.now() + TOTAL_BUDGET_MS;
-      const cfEchPromise = (queryMeta.qtype === 65 && queryMeta.qclass === 1) ? getLiveCfEch(deadline, env, ctx).catch(() => null) : null;
+      const cfEchPromise = (queryMeta.qtype === 65 && queryMeta.qclass === 1) ? getLiveCfEch(deadline, env) : null;
       const up = await postDoh(rawQuery, Math.min(PRIMARY_TIMEOUT_MS, Math.max(400, deadline - Date.now())));
-      if (!up.ok) return reply(up.status === 400 ? 'Upstream Error' : 'Bad Gateway', up.status);
+      if (!up.ok) return reply(up.status === 400 ? 'Upstream Error' : (up.status === 504 ? 'Gateway Timeout' : 'Bad Gateway'), up.status);
 
-      const finalBytes = await injectEch(up.bytes, queryMeta, cfEchPromise, deadline, env, ctx);
+      const finalBytes = await injectEch(up.bytes, queryMeta, cfEchPromise, deadline, env);
       return reply(finalBytes, 200, 'application/dns-message');
     } catch (err) {
       if (!authed) return deny();
