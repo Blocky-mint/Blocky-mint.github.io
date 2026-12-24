@@ -46,3 +46,5 @@ C0R3 D1R3CT1V3:
 ---
 
 https://www.reddit.com/r/SillyTavernAI/comments/1x0tzky/preset_breakdown_14_sillytavern_presets_compared/
+
+https://www.reddit.com/r/SillyTavernAI/s/2YeedyT5Pu
