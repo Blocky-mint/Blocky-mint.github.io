@@ -1,5 +1,4 @@
-// netosint.go - Concurrent passive network OSINT (Linux Mint & Android Termux)
-// Build: go build -ldflags="-s -w" -o netosint netosint.go
+// netosint.go - Concurrent passive network OSINT (Linux & Termux)
 package main
 
 import (
@@ -15,11 +14,15 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"sort"
+	"os/signal"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
+
+const maxWorkers = 64
 
 var errNotFound = errors.New("not found")
 
@@ -57,17 +60,23 @@ func newClient() *client {
 	}
 }
 
+func (c *client) logUnexpected(label string, err error) {
+	if err != nil && !errors.Is(err, errNotFound) && !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", label, err)
+	}
+}
+
 func (c *client) getJSON(ctx context.Context, rawURL string, dst any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "netosint/1.1")
+	req.Header.Set("User-Agent", "netosint/1.2")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNotFound {
 		return errNotFound
@@ -89,7 +98,7 @@ func (c *client) netInfo(ctx context.Context, resource string) (string, []string
 			ASNs   []string `json:"asns"`
 		} `json:"data"`
 	}
-	_ = c.ripe(ctx, "network-info", url.Values{"resource": {resource}}, &res)
+	c.logUnexpected("ripe network-info "+resource, c.ripe(ctx, "network-info", url.Values{"resource": {resource}}, &res))
 	return res.Data.Prefix, res.Data.ASNs
 }
 
@@ -110,20 +119,23 @@ type ipRecord struct {
 }
 
 func (c *client) inspectIP(ctx context.Context, ip string, includeBGP bool) ipRecord {
+	lookupCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
 	rec := ipRecord{IP: ip}
-	if names, err := c.dns.LookupAddr(ctx, ip); err == nil {
+	if names, err := c.dns.LookupAddr(lookupCtx, ip); err == nil {
 		for _, n := range names {
 			rec.PTRs = append(rec.PTRs, strings.TrimSuffix(n, "."))
 		}
 	}
 	var idb internetDB
-	if err := c.getJSON(ctx, "https://internetdb.shodan.io/"+ip, &idb); err == nil {
+	if err := c.getJSON(lookupCtx, "https://internetdb.shodan.io/"+ip, &idb); err == nil {
 		rec.Shodan = &idb
-	} else if !errors.Is(err, errNotFound) {
-		fmt.Fprintf(os.Stderr, "shodan %s: %v\n", ip, err)
+	} else {
+		c.logUnexpected("shodan "+ip, err)
 	}
 	if includeBGP {
-		rec.Prefix, rec.ASNs = c.netInfo(ctx, ip)
+		rec.Prefix, rec.ASNs = c.netInfo(lookupCtx, ip)
 	}
 	return rec
 }
@@ -137,8 +149,11 @@ func (c *client) inspectPrefixMeta(ctx context.Context, cidr string) map[string]
 				Status string `json:"status"`
 			} `json:"data"`
 		}
-		if err := c.ripe(ctx, "rpki-validation", url.Values{"resource": {asn}, "prefix": {cidr}}, &r); err == nil {
+		err := c.ripe(ctx, "rpki-validation", url.Values{"resource": {asn}, "prefix": {cidr}}, &r)
+		if err == nil {
 			rpki["AS"+asn] = r.Data.Status
+		} else {
+			c.logUnexpected("ripe rpki AS"+asn, err)
 		}
 	}
 	var hist struct {
@@ -148,7 +163,7 @@ func (c *client) inspectPrefixMeta(ctx context.Context, cidr string) map[string]
 			} `json:"by_origin"`
 		} `json:"data"`
 	}
-	_ = c.ripe(ctx, "routing-history", url.Values{"resource": {cidr}}, &hist)
+	c.logUnexpected("ripe routing-history "+cidr, c.ripe(ctx, "routing-history", url.Values{"resource": {cidr}}, &hist))
 	var origins []string
 	for _, o := range hist.Data.ByOrigin {
 		origins = append(origins, o.Origin)
@@ -156,8 +171,7 @@ func (c *client) inspectPrefixMeta(ctx context.Context, cidr string) map[string]
 	return map[string]any{"cidr": cidr, "routed_prefix": pfx, "asns": asns, "rpki": rpki, "historical_origins": origins}
 }
 
-func (c *client) inspectASN(ctx context.Context, asn string) map[string]any {
-	num := strings.TrimPrefix(strings.ToUpper(asn), "AS")
+func (c *client) inspectASN(ctx context.Context, num string) map[string]any {
 	var ov struct {
 		Data struct {
 			Holder    string `json:"holder"`
@@ -171,8 +185,8 @@ func (c *client) inspectASN(ctx context.Context, asn string) map[string]any {
 			} `json:"prefixes"`
 		} `json:"data"`
 	}
-	_ = c.ripe(ctx, "as-overview", url.Values{"resource": {"AS" + num}}, &ov)
-	_ = c.ripe(ctx, "announced-prefixes", url.Values{"resource": {"AS" + num}}, &pf)
+	c.logUnexpected("ripe as-overview AS"+num, c.ripe(ctx, "as-overview", url.Values{"resource": {"AS" + num}}, &ov))
+	c.logUnexpected("ripe announced-prefixes AS"+num, c.ripe(ctx, "announced-prefixes", url.Values{"resource": {"AS" + num}}, &pf))
 
 	prefixes := make([]string, 0, len(pf.Data.Prefixes))
 	for _, p := range pf.Data.Prefixes {
@@ -187,7 +201,7 @@ func (c *client) inspectASN(ctx context.Context, asn string) map[string]any {
 			Website     string `json:"website"`
 		} `json:"data"`
 	}
-	_ = c.getJSON(ctx, "https://api.peeringdb.com/api/net?asn="+url.QueryEscape(num), &pdb)
+	c.logUnexpected("peeringdb AS"+num, c.getJSON(ctx, "https://api.peeringdb.com/api/net?asn="+url.QueryEscape(num), &pdb))
 
 	out := map[string]any{
 		"asn":       "AS" + num,
@@ -245,7 +259,7 @@ func (c *client) inspectDomain(ctx context.Context, dom string) map[string]any {
 		for s := range seen {
 			ctNames = append(ctNames, s)
 		}
-		sort.Strings(ctNames)
+		slices.Sort(ctNames)
 	} else {
 		ctErr = err.Error()
 	}
@@ -269,26 +283,18 @@ func (c *client) inspectDomain(ctx context.Context, dom string) map[string]any {
 	return out
 }
 
-func expandCIDR(cidr string) ([]string, error) {
-	pfx, err := netip.ParsePrefix(cidr)
-	if err != nil {
-		return nil, err
+func writeJSON(mu *sync.Mutex, enc *json.Encoder, v any) {
+	if mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
 	}
-	pfx = pfx.Masked()
-	isV4Range := pfx.Addr().Is4() && pfx.Bits() < 31
-
-	var ips []string
-	for addr := pfx.Addr(); addr.IsValid() && pfx.Contains(addr); addr = addr.Next() {
-		if isV4Range && (addr == pfx.Addr() || !pfx.Contains(addr.Next())) {
-			continue
-		}
-		ips = append(ips, addr.String())
+	if err := enc.Encode(v); err != nil {
+		fmt.Fprintf(os.Stderr, "encode error: %v\n", err)
 	}
-	return ips, nil
 }
 
-func runStream(ctx context.Context, c *client, ips []string, workers int, includeBGP, skipEmpty bool) {
-	jobs := make(chan string, len(ips))
+func runStream(ctx context.Context, c *client, workers int, includeBGP, skipEmpty bool, produce func(out chan<- string)) {
+	jobs := make(chan string, workers*4)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	enc := json.NewEncoder(os.Stdout)
@@ -298,21 +304,54 @@ func runStream(ctx context.Context, c *client, ips []string, workers int, includ
 		go func() {
 			defer wg.Done()
 			for ip := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
 				rec := c.inspectIP(ctx, ip, includeBGP)
 				if skipEmpty && len(rec.PTRs) == 0 && rec.Shodan == nil {
 					continue
 				}
-				mu.Lock()
-				_ = enc.Encode(rec)
-				mu.Unlock()
+				writeJSON(&mu, enc, rec)
 			}
 		}()
 	}
-	for _, ip := range ips {
-		jobs <- ip
-	}
+
+	produce(jobs)
 	close(jobs)
 	wg.Wait()
+}
+
+func streamCIDR(ctx context.Context, pfx netip.Prefix, maxHosts int, out chan<- string) {
+	pfx = pfx.Masked()
+	isV4Range := pfx.Addr().Is4() && pfx.Bits() < 31
+	sent := 0
+	for addr := pfx.Addr(); addr.IsValid() && pfx.Contains(addr); addr = addr.Next() {
+		if isV4Range && (addr == pfx.Addr() || !pfx.Contains(addr.Next())) {
+			continue
+		}
+		if maxHosts > 0 && sent >= maxHosts {
+			fmt.Fprintf(os.Stderr, "reached -max-hosts=%d limit; stopping CIDR sweep\n", maxHosts)
+			return
+		}
+		select {
+		case out <- addr.String():
+			sent++
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func main() {
@@ -320,47 +359,92 @@ func main() {
 	cidrFlag := flag.String("cidr", "", "CIDR block: emits prefix BGP/RPKI/history + host sweep")
 	asnFlag := flag.String("asn", "", "ASN: RIPEstat overview/prefixes + PeeringDB")
 	domFlag := flag.String("domain", "", "Domain: DNS + RDAP (.id aware) + crt.sh")
-	workers := flag.Int("j", 8, "Concurrent workers")
+	workers := flag.Int("j", 8, "Concurrent workers (1..64)")
+	maxHosts := flag.Int("max-hosts", 4096, "Max hosts per CIDR sweep (0 = unlimited)")
+	timeout := flag.Duration("timeout", 2*time.Minute, "Overall operation timeout (0 = no limit)")
 	noBGP := flag.Bool("nobgp", false, "Skip per-IP RIPEstat lookups on stdin stream")
 	allFlag := flag.Bool("all", false, "Emit empty hosts during CIDR sweeps")
 	flag.Parse()
 
-	ctx := context.Background()
+	if *workers <= 0 || *workers > maxWorkers {
+		fmt.Fprintf(os.Stderr, "-j must be between 1 and %d\n", maxWorkers)
+		os.Exit(2)
+	}
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	ctx := sigCtx
+	if *timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(sigCtx, *timeout)
+		defer cancel()
+	}
+
 	c := newClient()
 	enc := json.NewEncoder(os.Stdout)
 
 	switch {
 	case *ipFlag != "":
-		if _, err := netip.ParseAddr(*ipFlag); err != nil {
+		addr, err := netip.ParseAddr(strings.TrimSpace(*ipFlag))
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "invalid ip: %v\n", err)
 			os.Exit(1)
 		}
-		_ = enc.Encode(c.inspectIP(ctx, *ipFlag, true))
+		writeJSON(nil, enc, c.inspectIP(ctx, addr.String(), true))
 	case *cidrFlag != "":
-		ips, err := expandCIDR(*cidrFlag)
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(*cidrFlag))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "invalid cidr: %v\n", err)
 			os.Exit(1)
 		}
-		_ = enc.Encode(c.inspectPrefixMeta(ctx, *cidrFlag))
-		runStream(ctx, c, ips, *workers, false, !*allFlag)
+		writeJSON(nil, enc, c.inspectPrefixMeta(ctx, pfx.String()))
+		runStream(ctx, c, *workers, false, !*allFlag, func(out chan<- string) {
+			streamCIDR(ctx, pfx, *maxHosts, out)
+		})
 	case *asnFlag != "":
-		_ = enc.Encode(c.inspectASN(ctx, *asnFlag))
-	case *domFlag != "":
-		_ = enc.Encode(c.inspectDomain(ctx, *domFlag))
-	default:
-		var ips []string
-		sc := bufio.NewScanner(os.Stdin)
-		for sc.Scan() {
-			s := strings.TrimSpace(sc.Text())
-			if _, err := netip.ParseAddr(s); err == nil {
-				ips = append(ips, s)
-			}
+		num := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(*asnFlag)), "AS")
+		if !isDigits(num) {
+			fmt.Fprintf(os.Stderr, "invalid asn: %q\n", *asnFlag)
+			os.Exit(1)
 		}
-		if len(ips) == 0 {
+		writeJSON(nil, enc, c.inspectASN(ctx, num))
+	case *domFlag != "":
+		dom := strings.TrimSpace(*domFlag)
+		if dom == "" {
+			fmt.Fprintln(os.Stderr, "empty domain")
+			os.Exit(1)
+		}
+		writeJSON(nil, enc, c.inspectDomain(ctx, dom))
+	default:
+		if fi, err := os.Stdin.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
 			flag.Usage()
 			os.Exit(2)
 		}
-		runStream(ctx, c, ips, *workers, !*noBGP, false)
+		sent := 0
+		var scanErr error
+		runStream(ctx, c, *workers, !*noBGP, false, func(out chan<- string) {
+			sc := bufio.NewScanner(os.Stdin)
+			for sc.Scan() {
+				s := strings.TrimSpace(sc.Text())
+				if addr, err := netip.ParseAddr(s); err == nil {
+					select {
+					case out <- addr.String():
+						sent++
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+			scanErr = sc.Err()
+		})
+		if scanErr != nil {
+			fmt.Fprintf(os.Stderr, "stdin read error: %v\n", scanErr)
+			os.Exit(1)
+		}
+		if sent == 0 && ctx.Err() == nil {
+			flag.Usage()
+			os.Exit(2)
+		}
 	}
 }
